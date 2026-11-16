@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from src.auth import LoginJms
+from src.reports import REPORT_REGISTRY, BaseReport
+from .logger import RunLogger
+from .runner import ReportRunner
+
+
+class Orquestrador:
+    """Lê a agenda e decide quais relatórios devem rodar agora.
+
+    Fluxo: login JMS (se necessário) → seleciona relatórios → executa um a um.
+    """
+
+    def __init__(
+        self,
+        schedule_path: Path | str,
+        data_dir: Path | str,
+        logs_dir: Path | str,
+        env_path: Path | str | None = None,
+    ) -> None:
+        self.schedule_path = Path(schedule_path)
+        self.data_dir = Path(data_dir)
+        self.logs_dir = Path(logs_dir)
+        self.env_path = Path(env_path) if env_path else self.schedule_path.parent.parent / ".env"
+        self.schedule = self._load_schedule()
+
+    def _load_schedule(self) -> dict[str, Any]:
+        if not self.schedule_path.exists():
+            raise FileNotFoundError(f"Agenda não encontrada: {self.schedule_path}")
+        with self.schedule_path.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+        if "reports" not in data:
+            raise ValueError("schedule.json precisa ter a chave 'reports'")
+        return data
+
+    def _matches_time(self, rules: dict[str, Any], now: datetime) -> bool:
+        if not rules.get("enabled", True):
+            return False
+
+        hour_rule = rules.get("hour", "*")
+        minute_rule = rules.get("minute", 0)
+
+        hour_ok = hour_rule == "*" or (
+            isinstance(hour_rule, list) and now.hour in hour_rule
+        ) or hour_rule == now.hour
+
+        minute_ok = minute_rule == "*" or minute_rule == now.minute
+
+        return bool(hour_ok and minute_ok)
+
+    def get_due_reports(self, now: datetime | None = None) -> list[str]:
+        """Retorna os nomes dos relatórios que devem rodar neste horário."""
+        now = now or datetime.now()
+        due: list[str] = []
+        for name, rules in self.schedule.get("reports", {}).items():
+            if self._matches_time(rules or {}, now):
+                due.append(name)
+        return due
+
+    def _build_report(self, name: str) -> BaseReport:
+        report_cls = REPORT_REGISTRY.get(name)
+        if report_cls is None:
+            raise KeyError(
+                f"Relatório '{name}' está na agenda, mas não existe em REPORT_REGISTRY"
+            )
+        return report_cls(name=name, data_dir=self.data_dir)
+
+    def _precisa_login(self, names: list[str]) -> bool:
+        for name in names:
+            report_cls = REPORT_REGISTRY.get(name)
+            if report_cls is not None and getattr(report_cls, "requires_login", True):
+                return True
+        return False
+
+    def testar_login(self, headless: bool | None = None) -> bool:
+        """Executa só o passo de login (útil para validar credenciais)."""
+        logger = RunLogger(self.logs_dir)
+        logger.start_run()
+        login = LoginJms(logger=logger, env_path=self.env_path, headless=headless)
+        try:
+            login.entrar()
+            ok = login.esta_logado()
+            logger.end_run(
+                status="ok" if ok else "error",
+                message="Teste de login finalizado",
+            )
+            return ok
+        except Exception as exc:  # noqa: BLE001
+            logger.end_run(status="error", message=str(exc))
+            return False
+        finally:
+            login.fechar()
+
+    def run(self, force_reports: list[str] | None = None, now: datetime | None = None) -> dict[str, str]:
+        """Executa os relatórios devidos (ou a lista forçada) e retorna status por relatório."""
+        logger = RunLogger(self.logs_dir)
+        logger.start_run()
+
+        now = now or datetime.now()
+        names = force_reports if force_reports is not None else self.get_due_reports(now)
+
+        logger.log(
+            report="orquestrador",
+            step="select",
+            status="ok",
+            message=f"Relatórios selecionados: {names or 'nenhum'}",
+            extra={"force": force_reports is not None, "when": now.isoformat(timespec="seconds")},
+        )
+
+        results: dict[str, str] = {}
+        if not names:
+            logger.end_run(status="ok", message="Nenhum relatório para executar neste horário")
+            return results
+
+        login: LoginJms | None = None
+        overall = "ok"
+
+        try:
+            if self._precisa_login(names):
+                logger.log(
+                    report="orquestrador",
+                    step="login",
+                    status="running",
+                    message="Iniciando autenticação no JMS",
+                )
+                login = LoginJms(logger=logger, env_path=self.env_path)
+                login.entrar()
+                logger.log(
+                    report="orquestrador",
+                    step="login",
+                    status="ok",
+                    message="Autenticação JMS concluída",
+                )
+
+            runner = ReportRunner(logger)
+            for name in names:
+                try:
+                    report = self._build_report(name)
+                    if login is not None and report.requires_login:
+                        report.set_sessao(login)
+                    results[name] = runner.execute(report)
+                except Exception as exc:  # noqa: BLE001
+                    overall = "error"
+                    results[name] = "error"
+                    logger.log(
+                        report=name,
+                        step="orquestrador",
+                        status="error",
+                        message=str(exc),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            overall = "error"
+            logger.log(
+                report="orquestrador",
+                step="login",
+                status="error",
+                message=str(exc),
+            )
+        finally:
+            if login is not None:
+                login.fechar()
+
+        if any(status == "error" for status in results.values()):
+            overall = "error"
+
+        logger.end_run(
+            status=overall,
+            message=f"Resultados: {results}",
+        )
+        return results

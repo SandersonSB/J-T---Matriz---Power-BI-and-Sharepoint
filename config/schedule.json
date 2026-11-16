@@ -1,0 +1,23 @@
+{
+  "timezone": "America/Sao_Paulo",
+  "reports": {
+    "sla_clientes_pacote_problematico": {
+      "enabled": false,
+      "hour": 8,
+      "minute": 0,
+      "description": "SLA Clientes · Pacote problemático (produção; roda antes da taxa)"
+    },
+    "sla_clientes_taxa_cumprimento_prazo": {
+      "enabled": false,
+      "hour": 8,
+      "minute": 0,
+      "description": "SLA Clientes · Taxa cumprimento prazo (Producao ok; agenda off até 1ª carga estabilizar — rode main.py)"
+    },
+    "example_report": {
+      "enabled": false,
+      "hour": "*",
+      "minute": 0,
+      "description": "Relatório placeholder (não usar)"
+    }
+  }
+}

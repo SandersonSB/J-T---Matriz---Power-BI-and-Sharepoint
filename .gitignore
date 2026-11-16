@@ -1,0 +1,33 @@
+# Segredos / ambiente local
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Dados e logs da automação (não sobem)
+data/**
+!data/.gitkeep
+logs/**
+!logs/.gitkeep
+
+# Browser / dumps locais
+.playwright/
+*.png
+*.jpg
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.code-workspace
+
+# Probes / lixo temporário
+_probe_*.py

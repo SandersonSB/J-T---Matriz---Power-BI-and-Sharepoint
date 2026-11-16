@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from dotenv import load_dotenv
+from selenium import webdriver
+from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.remote.webdriver import WebDriver
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+from webdriver_manager.chrome import ChromeDriverManager
+
+if TYPE_CHECKING:
+    from src.core.logger import RunLogger
+
+
+class LoginJms:
+    """Login no JMS Brasil com ChromeDriver.
+
+    Fluxo:
+      1. Abre o driver do Chrome
+      2. Acessa a tela de login
+      3. Digita usuário (código do funcionário)
+      4. Digita senha
+      5. Clica em 登录 (Login)
+      6. Confirma que saiu da tela de login
+    """
+
+    LOGIN_URL = "https://jmsbr.jtjms-br.com/login"
+
+    SELECTOR_USUARIO = 'input[placeholder="请输入员工编号"]'
+    SELECTOR_SENHA = 'input[placeholder="请输密码"]'
+    # O site já usou lg-btn e login-btn; cobrimos os dois
+    SELECTOR_BOTAO_LOGIN = "button.login-btn, button.lg-btn, button.el-button--primary"
+
+    def __init__(
+        self,
+        *,
+        usuario: str | None = None,
+        senha: str | None = None,
+        headless: bool | None = None,
+        timeout_s: int = 60,
+        logger: RunLogger | None = None,
+        env_path: Path | str | None = None,
+    ) -> None:
+        load_dotenv(dotenv_path=env_path)
+
+        self.usuario = usuario or os.getenv("JMS_USUARIO", "").strip()
+        self.senha = senha or os.getenv("JMS_SENHA", "").strip()
+        if headless is None:
+            headless = os.getenv("JMS_HEADLESS", "false").lower() in {"1", "true", "yes", "sim"}
+        self.headless = headless
+        self.timeout_s = timeout_s
+        self.logger = logger
+        self.driver: WebDriver | None = None
+
+    @property
+    def page(self) -> WebDriver:
+        """Compatível com BaseReport.set_sessao (usa o driver como sessão)."""
+        return self.obter_driver()
+
+    def obter_driver(self) -> WebDriver:
+        if self.driver is None:
+            raise RuntimeError("Driver ainda não foi aberto. Chame entrar() primeiro.")
+        return self.driver
+
+    def _log(self, step: str, status: str, message: str = "", **extra) -> None:
+        if self.logger is None:
+            print(f"[LoginJms] {step}={status} {message}".strip())
+            return
+        self.logger.log(
+            report="login_jms",
+            step=step,
+            status=status,
+            message=message,
+            extra=extra or None,
+        )
+
+    def _wait(self) -> WebDriverWait:
+        return WebDriverWait(self.obter_driver(), self.timeout_s)
+
+    def _validar_credenciais(self) -> None:
+        if not self.usuario or not self.senha:
+            raise ValueError(
+                "Credenciais JMS ausentes. Defina JMS_USUARIO e JMS_SENHA no arquivo .env"
+            )
+
+    def abrir_driver(self) -> WebDriver:
+        """Abre o ChromeDriver e vai para a página de login."""
+        self._log("abrir_driver", "running", "Abrindo ChromeDriver")
+
+        options = Options()
+        options.add_argument("--start-maximized")
+        options.add_argument("--disable-notifications")
+        options.add_argument("--lang=pt-BR")
+        if self.headless:
+            options.add_argument("--headless=new")
+            options.add_argument("--window-size=1920,1080")
+
+        service = Service(ChromeDriverManager().install())
+        self.driver = webdriver.Chrome(service=service, options=options)
+        self.driver.set_page_load_timeout(self.timeout_s)
+
+        self._log("abrir_pagina", "running", f"Acessando {self.LOGIN_URL}")
+        self.driver.get(self.LOGIN_URL)
+        self._wait().until(EC.visibility_of_element_located((By.CSS_SELECTOR, self.SELECTOR_USUARIO)))
+        self._tratar_dialogos()
+        self._log("abrir_driver", "ok", "Driver aberto e tela de login carregada")
+        return self.driver
+
+    def _preencher_campo(self, selector: str, valor: str) -> None:
+        """Preenche input do Element UI/Vue com setter nativo + digitação."""
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.keys import Keys
+
+        driver = self.obter_driver()
+        campo = self._wait().until(EC.visibility_of_element_located((By.CSS_SELECTOR, selector)))
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", campo)
+        ActionChains(driver).move_to_element(campo).click().perform()
+        campo.send_keys(Keys.CONTROL, "a")
+        campo.send_keys(Keys.BACKSPACE)
+
+        # Digita caractere a caractere para o Vue capturar
+        for char in valor:
+            campo.send_keys(char)
+            time.sleep(0.02)
+
+        # Força binding Vue 2 / Element UI
+        driver.execute_script(
+            """
+            const el = arguments[0];
+            const value = arguments[1];
+            const proto = window.HTMLInputElement.prototype;
+            const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (descriptor && descriptor.set) {
+              descriptor.set.call(el, value);
+            } else {
+              el.value = value;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+            """,
+            campo,
+            valor,
+        )
+
+    def digitar_usuario(self) -> None:
+        """Localiza o campo de usuário e digita o código do funcionário."""
+        self._validar_credenciais()
+        self._log("digitar_usuario", "running", "Digitando usuário")
+        self._preencher_campo(self.SELECTOR_USUARIO, self.usuario)
+        self._log("digitar_usuario", "ok", "Usuário preenchido")
+
+    def digitar_senha(self) -> None:
+        """Localiza o campo de senha e digita a senha."""
+        self._validar_credenciais()
+        self._log("digitar_senha", "running", "Digitando senha")
+        self._preencher_campo(self.SELECTOR_SENHA, self.senha)
+        self._log("digitar_senha", "ok", "Senha preenchida")
+
+    def clicar_login(self) -> None:
+        """Clica no botão 登录 (Login)."""
+        self._log("clicar_login", "running", "Clicando no botão Login")
+        driver = self.obter_driver()
+        botao = self._wait().until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, self.SELECTOR_BOTAO_LOGIN))
+        )
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", botao)
+        time.sleep(0.3)
+        try:
+            botao.click()
+        except Exception:  # noqa: BLE001
+            driver.execute_script("arguments[0].click();", botao)
+        self._log("clicar_login", "ok", "Botão Login clicado")
+
+    def _tratar_dialogos(self) -> None:
+        """Confirma diálogos pós-login (termos / avisos), se aparecerem."""
+        driver = self.obter_driver()
+        textos = ("同 意", "同意", "确 定", "同意无异议")
+        for texto in textos:
+            try:
+                botoes = driver.find_elements(By.XPATH, f"//button[contains(., '{texto}')]")
+                for botao in botoes:
+                    if botao.is_displayed() and botao.is_enabled():
+                        botao.click()
+                        self._log("dialogo", "ok", f"Diálogo confirmado: {texto}")
+                        time.sleep(0.5)
+            except Exception:  # noqa: BLE001
+                continue
+
+    def _tem_captcha(self) -> bool:
+        driver = self.obter_driver()
+        textos = ("拖动下方滑块", "完成拼图", "验证", "slider", "captcha")
+        page = driver.page_source.lower()
+        if any(t.lower() in page for t in textos):
+            # Confirma por elemento visível quando possível
+            for xpath in (
+                "//*[contains(text(),'拖动下方滑块')]",
+                "//*[contains(text(),'完成拼图')]",
+                "//*[contains(@class,'captcha')]",
+                "//*[contains(@class,'slide')]",
+            ):
+                for el in driver.find_elements(By.XPATH, xpath):
+                    try:
+                        if el.is_displayed():
+                            return True
+                    except Exception:  # noqa: BLE001
+                        continue
+        return False
+
+    def aguardar_login(self) -> None:
+        """Espera a URL sair de /login; se houver captcha, aguarda resolução manual."""
+        self._log("aguardar_login", "running", "Aguardando autenticação")
+        # Captcha costuma exigir intervenção humana — dá mais tempo
+        fim = time.time() + max(self.timeout_s, 180)
+        avisou_captcha = False
+
+        while time.time() < fim:
+            self._tratar_dialogos()
+            url = self.obter_driver().current_url
+            if "/login" not in url:
+                self._log("aguardar_login", "ok", f"Login confirmado. URL: {url}")
+                return
+
+            if self._tem_captcha() and not avisou_captcha:
+                avisou_captcha = True
+                self._log(
+                    "captcha",
+                    "waiting",
+                    "Captcha/quebra-cabeça detectado. Resolva manualmente na janela do Chrome.",
+                )
+                print(
+                    "\n>>> CAPTCHA detectado no JMS.\n"
+                    ">>> Arraste o quebra-cabeça na janela do Chrome para continuar.\n"
+                )
+
+            time.sleep(0.5)
+
+        raise TimeoutException(
+            "Login não concluído. "
+            "Se apareceu captcha (quebra-cabeça), resolva manualmente e tente de novo. "
+            f"URL atual: {self.obter_driver().current_url}"
+        )
+
+    def esta_logado(self) -> bool:
+        if self.driver is None:
+            return False
+        return "/login" not in self.driver.current_url
+
+    def entrar(self) -> WebDriver:
+        """Fluxo completo do login."""
+        self._log("start", "ok", "Início do login JMS")
+        try:
+            self.abrir_driver()
+            self.digitar_usuario()
+            self.digitar_senha()
+            self.clicar_login()
+            self.aguardar_login()
+            self._log("done", "ok", "Login JMS concluído com sucesso")
+            return self.obter_driver()
+        except Exception as exc:
+            self._log("error", "error", str(exc))
+            self.fechar()
+            raise
+
+    def fechar(self) -> None:
+        """Fecha o navegador e libera o driver."""
+        self._log("fechar", "running", "Fechando ChromeDriver")
+        if self.driver is not None:
+            try:
+                self.driver.quit()
+            except Exception:  # noqa: BLE001
+                pass
+        self.driver = None
+        self._log("fechar", "ok", "Driver encerrado")
