@@ -4,4 +4,11 @@ webdriver-manager>=4.0.1
 python-dateutil>=2.9.0
 websocket-client>=1.8.0
 openpyxl>=3.1.0
+pandas>=2.0.0
+xlsxwriter>=3.0.0
+python-calamine>=0.2.0
+pyarrow>=15.0.0
+requests>=2.31.0
+msal>=1.28.0
+Office365-REST-Python-Client>=2.5.0
 

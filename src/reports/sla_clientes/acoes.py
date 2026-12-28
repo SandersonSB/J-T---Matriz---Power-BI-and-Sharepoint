@@ -45,6 +45,14 @@ def _pausa_502_s() -> float:
         return 15.0
 
 
+def marca_url(url: str) -> str:
+    """Último trecho do path, sem query. Identifica a tela do JMS."""
+    base = (url or "").split("?", 1)[0].rstrip("/").lower()
+    if not base:
+        return ""
+    return base.rsplit("/", 1)[-1]
+
+
 class DownloadInfraError(RuntimeError):
     """Falha de infra no download (ex.: 502 Bad Gateway no Azure)."""
 
@@ -60,15 +68,92 @@ class AcoesAgingDetalhes:
     def __init__(self, driver: WebDriver, *, log: LogFn | None = None) -> None:
         self.driver = driver
         self.log = log or _noop_log
+        self.url_tela = self.URL
+        self._reabrir_tela: Callable[[], None] | None = None
+
+    def definir_url_tela(
+        self, url: str, *, reabrir: Callable[[], None] | None = None
+    ) -> None:
+        """Tela que a recuperação de 502/download deve reabrir. Não é sempre a taxa."""
+        self.url_tela = url
+        if reabrir is not None:
+            self._reabrir_tela = reabrir
 
     # ---------- navegação ----------
     def abrir_tela(self) -> None:
         self.log("acao", "running", f"Abrindo AgingReport: {self.URL}")
-        self.driver.get(self.URL)
-        WebDriverWait(self.driver, 40).until(
-            lambda d: d.execute_script("return document.readyState") == "complete"
-        )
+        try:
+            self.driver.set_page_load_timeout(45)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.driver.get(self.URL)
+        except Exception as exc:  # noqa: BLE001
+            self.log(
+                "acao",
+                "running",
+                f"AgingReport — page load lento ({type(exc).__name__}); seguindo",
+            )
+        try:
+            self.driver.set_script_timeout(8)
+        except Exception:  # noqa: BLE001
+            pass
+        fim = time.time() + 40
+        while time.time() < fim:
+            try:
+                if self.driver.execute_script("return document.readyState") == "complete":
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.4)
         time.sleep(2.0)
+
+    def _reabrir_url_tela(self) -> None:
+        """Reabre a URL deste relatório. A taxa usa abrir_tela; os outros, o callback."""
+        url = self.url_tela or self.URL
+        if self._reabrir_tela is not None and marca_url(url) != marca_url(self.URL):
+            self._reabrir_tela()
+            return
+        self.abrir_tela()
+
+    def garantir_url_tela(self) -> None:
+        """Se a aba não está na URL deste relatório, reabre. Se continuar errada, para."""
+        marca = marca_url(self.url_tela or self.URL)
+        try:
+            atual = self.driver.current_url or ""
+        except Exception:  # noqa: BLE001
+            atual = ""
+        baixa = atual.lower()
+        try:
+            title = (self.driver.title or "").lower()
+        except Exception:  # noqa: BLE001
+            title = ""
+        ruim = (
+            not marca
+            or marca not in baixa
+            or "502" in title
+            or "bad gateway" in title
+            or "report-download" in baixa
+            or "pro-jmsbr-file" in baixa
+            or "datacabin" in baixa
+        )
+        if not ruim:
+            return
+        self.log(
+            "acao",
+            "running",
+            f"URL não é a deste relatório (esperava {marca}). "
+            f"Está em {atual[:180]} — reabrindo",
+        )
+        self._reabrir_url_tela()
+        try:
+            depois = (self.driver.current_url or "").lower()
+        except Exception:  # noqa: BLE001
+            depois = ""
+        if marca not in depois:
+            raise RuntimeError(
+                f"URL errada depois de reabrir: esperava '{marca}', está em {depois[:180]}"
+            )
 
     def _raiz_detalhes_js(self) -> str:
         """JS: raiz da aba Detalhes. NÃO usa .is-active — neste site os panes não têm essa classe."""
@@ -180,8 +265,9 @@ class AcoesAgingDetalhes:
             for (const w of wraps) {
               const title=limpar((w.querySelector('.el-dialog__title,.el-message-box__title')||{}).innerText||'');
               const txt=limpar(w.innerText||'');
-              // não fecha Central de Downloads / export
+              // não fecha Central de Downloads nem o aviso "confirmar exportação"
               if (title.includes('download') || txt.includes('documento exportado')) continue;
+              if (txt.includes('centro de download') || txt.includes('exportar o arquivo') || txt.includes('uma vez exportado')) continue;
               for (const b of w.querySelectorAll('button')) {
                 const t=limpar(b.innerText||'');
                 if (
@@ -472,9 +558,11 @@ class AcoesAgingDetalhes:
         )
         time.sleep(0.8)
         self._aguardar_loading()
-        # Se a grade não veio, tenta mais uma vez
-        if not self._grid_tem_linhas():
-            self.log("acao", "running", "Grade vazia após Consultar — tentando de novo")
+        tem = self._grid_tem_linhas()
+        tentativa = 1
+        while not tem and tentativa < 5:
+            tentativa += 1
+            self.log("acao", "running", f"Grade vazia após Consultar — consulta {tentativa}/5")
             self._clicar_botao(
                 "consultar",
                 "query",
@@ -484,7 +572,7 @@ class AcoesAgingDetalhes:
             )
             time.sleep(0.8)
             self._aguardar_loading()
-        tem = self._grid_tem_linhas()
+            tem = self._grid_tem_linhas()
         self.log(
             "acao",
             "ok" if tem else "running",
@@ -503,33 +591,62 @@ class AcoesAgingDetalhes:
             no_dialog=True,
         )
         time.sleep(1.0)
-        # Confirma diálogos de export se existirem (só wrappers VISÍVEIS)
-        confirmou = self.driver.execute_script(
-            """
-            const limpar=(s)=>(s||'').replace(/\\s+/g,' ').trim().toLowerCase();
-            const roots = [
-              ...document.querySelectorAll('.el-message-box__wrapper, .el-dialog__wrapper')
-            ].filter(w => {
-              const st=getComputedStyle(w); const r=w.getBoundingClientRect();
-              return st.display !== 'none' && r.width > 50 && r.height > 50;
-            });
-            for (const root of roots) {
-              const title=limpar((root.querySelector('.el-dialog__title,.el-message-box__title')||{}).innerText||'');
-              // não clicar confirmar em Central de Downloads
-              if (title.includes('download') || title.includes('documento')) continue;
-              for (const b of root.querySelectorAll('button')) {
-                const t = limpar(b.innerText||'');
-                if (['confirmar','ok','确定','sim'].includes(t) || t.includes('confirm')) {
-                  const r=b.getBoundingClientRect();
-                  if (r.width>0) { b.click(); return t; }
+        # O aviso "ir ao centro de download" só fecha com clique real.
+        # b.click() do JS não dispensa esse message-box.
+        confirmou = None
+        limite_aviso = time.time() + 8
+        while time.time() < limite_aviso and not confirmou:
+            botao = self.driver.execute_script(
+                """
+                const limpar=(s)=>(s||'').replace(/\\s+/g,' ').trim().toLowerCase();
+                const visivel=(el)=>{
+                  const st=getComputedStyle(el); const r=el.getBoundingClientRect();
+                  return st.display!=='none' && st.visibility!=='hidden' && r.width>8 && r.height>8;
+                };
+                const boxes=[...document.querySelectorAll('.el-message-box__wrapper')].filter(visivel);
+                for (const box of boxes) {
+                  const txt=limpar(box.innerText||'');
+                  if (!txt.includes('export') && !txt.includes('centro de download') && !txt.includes('下载')) continue;
+                  for (const b of box.querySelectorAll('button')) {
+                    const t=limpar(b.innerText||'');
+                    if (t==='confirmar' || t==='ok' || t==='确定' || t==='sim' || t.includes('confirm')) {
+                      return b;
+                    }
+                  }
                 }
-              }
-            }
-            return null;
-            """
-        )
+                return null;
+                """
+            )
+            if botao is None:
+                time.sleep(0.3)
+                continue
+            ActionChains(self.driver).move_to_element(botao).pause(0.05).click().perform()
+            confirmou = (botao.text or "confirmar").strip()
         if confirmou:
-            self.log("acao", "ok", f"Confirmou export: {confirmou}")
+            sumiu = False
+            fim_sumiu = time.time() + 6
+            while time.time() < fim_sumiu:
+                ainda = self.driver.execute_script(
+                    """
+                    const limpar=(s)=>(s||'').replace(/\\s+/g,' ').trim().toLowerCase();
+                    return [...document.querySelectorAll('.el-message-box__wrapper')].some(w => {
+                      const st=getComputedStyle(w); const r=w.getBoundingClientRect();
+                      if (st.display==='none' || r.width<50) return false;
+                      const txt=limpar(w.innerText||'');
+                      return txt.includes('centro de download') || txt.includes('exportar o arquivo');
+                    });
+                    """
+                )
+                if not ainda:
+                    sumiu = True
+                    break
+                time.sleep(0.3)
+            self.log(
+                "acao",
+                "ok" if sumiu else "running",
+                f"Confirmou export: {confirmou}"
+                + ("" if sumiu else " — o aviso demorou a fechar; a tarefa segue na Central"),
+            )
         # Dá tempo da fila da Central receber a tarefa nova
         time.sleep(2.5)
         self.log(
@@ -1991,8 +2108,12 @@ class AcoesAgingDetalhes:
             });
             const wrap = wraps.find(w => {
               const t = limpar((w.querySelector('.el-dialog__title')||{}).innerText || w.innerText || '');
-              return t.includes('download') || t.includes('documento exportado') || t.includes('下载');
-            }) || wraps.find(w => limpar(w.innerText||'').includes('download')) || null;
+              return t.includes('download') || t.includes('documento exportado') || t.includes('下载')
+                || t.includes('exportar detalh') || t.includes('tempo de exporta');
+            }) || wraps.find(w => {
+              const tx = limpar(w.innerText||'');
+              return tx.includes('download') || tx.includes('exportar detalh') || tx.includes('tempo de exporta');
+            }) || null;
             return wrap;
         """
 
@@ -2109,13 +2230,17 @@ class AcoesAgingDetalhes:
         nome_contem: str = "Detalhes",
         exportado_em: datetime | None = None,
         linhas_antes: list[str] | None = None,
+        aceitar_desde: datetime | None = None,
     ) -> Path:
-        """Na Central: espera a tarefa DESTE export (não a Concluída antiga).
+        """Na Central: baixa a tarefa desta tentativa do dia.
 
-        Só baixa linha Detalhes que:
-          - tem horário >= exportado_em (com folga de 5s), OU
-          - não existia em ``linhas_antes``;
-        e está Concluída. Se ainda Processando, espera — nunca pega o dia anterior.
+        O clique mais recente fica no topo. Se a linha de baixo (export
+        anterior da mesma tentativa) já está Concluída, baixa essa — não
+        espera a de cima. Linha anterior ao primeiro export deste dia
+        continua ignorada. Processando trava e espera no máximo 20 min;
+        os 90s só valem quando nenhuma tarefa desta tentativa apareceu.
+        "Na fila" é a fila compartilhada de vários usuários: trava nessa
+        linha e espera, sem clicar em Exportar de novo.
         """
         staging = Path(staging)
         staging.mkdir(parents=True, exist_ok=True)
@@ -2123,10 +2248,17 @@ class AcoesAgingDetalhes:
         # Folga: relógio do site pode atrasar 1–2s em relação ao clique
         if exportado_em is None:
             exportado_em = datetime.now()
+        # Piso = primeiro export desta tentativa do dia. Refazer o clique
+        # não pode fazer o robô ignorar a linha de baixo que já concluiu.
+        piso_em = exportado_em
+        if aceitar_desde is not None and aceitar_desde <= exportado_em:
+            piso_em = aceitar_desde
         min_ts = (exportado_em.timestamp() - 5) * 1000  # JS Date ms
+        piso_ts = (piso_em.timestamp() - 5) * 1000
         min_iso = exportado_em.strftime("%Y-%m-%d %H:%M:%S")
         fingerprints_antes = list(linhas_antes or [])
         tarefa_esperada = ""  # ID da linha Em andamento desta rodada
+        andamento_desde: float | None = None
         try:
             sem_tarefa_max_s = max(
                 30.0, float(os.getenv("SLA_CENTRAL_SEM_TAREFA_S", "90") or "90")
@@ -2134,6 +2266,16 @@ class AcoesAgingDetalhes:
         except ValueError:
             sem_tarefa_max_s = 90.0
         sem_tarefa_desde: float | None = None
+        # "Na fila" é fila de vários usuários. Exportar de novo só piora.
+        try:
+            fila_max_s = max(
+                timeout_s,
+                float(os.getenv("SLA_CENTRAL_FILA_MAX_S", "1200") or "1200"),
+            )
+        except ValueError:
+            fila_max_s = max(timeout_s, 1200.0)
+        fila_desde: float | None = None
+        relogio_processando = False
 
         self.abrir_central_downloads()
         fim = time.time() + timeout_s
@@ -2141,8 +2283,13 @@ class AcoesAgingDetalhes:
         self.log(
             "acao",
             "running",
-            f"Central: aguardando tarefa nova (>= {min_iso}), "
-            f"ignorando {len(fingerprints_antes)} linha(s) anteriores",
+            f"Central: aguardando tarefa nova (>= {min_iso}"
+            + (
+                f", aceita concluída desde {piso_em:%Y-%m-%d %H:%M:%S}"
+                if (exportado_em - piso_em).total_seconds() > 2
+                else ""
+            )
+            + f"), ignorando {len(fingerprints_antes)} linha(s) anteriores",
         )
         while time.time() < fim:
             # refresh consultar no modal VISÍVEL
@@ -2172,6 +2319,7 @@ class AcoesAgingDetalhes:
                 const minTs = Number(arguments[1]) || 0;
                 const antesSet = new Set(arguments[2] || []);
                 const esperada = (arguments[3]||'').toString();
+                const pisoTs = Number(arguments[4]) || minTs;
                 // Usa o PRIMEIRO horário da linha (= início da tarefa).
                 // O 2º horário (Sucesso em …) não deve decidir o match.
                 const scoreTs = (txt) => {
@@ -2192,15 +2340,12 @@ class AcoesAgingDetalhes:
                   if (alvo && (t.includes(alvo) || t.includes('detalhe'))) return true;
                   return t.includes('taxa de cumprimento');
                 };
-                // Critério duro: se a linha tem horário de INÍCIO < minTs,
-                // é export anterior — NUNCA baixar, mesmo que o texto mude
-                // (Em andamento → Sucesso) e saia do fingerprint do snapshot.
-                const ehNova = (txt, ts, tid) => {
-                  if (esperada && tid && tid !== esperada) return false;
-                  if (ts && ts < minTs) return false;
-                  if (ts && ts >= minTs) return true;
-                  // Sem timestamp confiável: só aceita se não existia antes do Export
-                  if (!antesSet.has(txt)) return true;
+                // Antes do primeiro export deste dia: nunca baixar.
+                // Entre o primeiro export e o clique mais recente: a linha
+                // de baixo já pode estar Concluída — essa a gente baixa.
+                const ehDestaTentativa = (txt, ts) => {
+                  if (ts && ts >= pisoTs) return true;
+                  if (!ts && !antesSet.has(txt)) return true;
                   return false;
                 };
                 const candidatas = rows.filter(tr => ehDetalhe(limpar(tr.innerText)));
@@ -2210,6 +2355,7 @@ class AcoesAgingDetalhes:
 
                 let andamentoNovo = null;
                 let andamentoTid = '';
+                let andamentoFila = false;
                 let grandeNovo = null;
                 let antigaConcluida = null;
                 for (const tr of ordenadas) {
@@ -2221,24 +2367,33 @@ class AcoesAgingDetalhes:
                     || estado.includes('sucesso') || estado.includes('success')
                     || estado.includes('成功');
                   const grande = estado.includes('过大') || estado.includes('arquivo grande');
+                  const naFila = estado.includes('na fila') || estado.includes('em fila');
                   const andamento = estado.includes('andamento') || estado.includes('progress')
                     || estado.includes('process') || estado.includes('进行') || estado.includes('não inici')
-                    || estado.includes('nao inici') || estado.includes('waiting');
+                    || estado.includes('nao inici') || estado.includes('waiting') || naFila;
 
-                  if (!ehNova(txt, ts, tid)) {
+                  if (!ehDestaTentativa(txt, ts)) {
                     if (concluido && !antigaConcluida) antigaConcluida = txt.slice(0,180);
-                    continue; // export antigo — NÃO baixar
+                    continue; // anterior a esta tentativa do dia — NÃO baixar
                   }
+                  if (esperada && tid && tid !== esperada && !concluido) continue;
                   if (grande) { grandeNovo = txt.slice(0,220); continue; }
                   if (!concluido) {
                     if (andamento && !andamentoNovo) {
                       andamentoNovo = txt.slice(0,220);
-                      andamentoTid = tid;
+                      andamentoTid = tid || (ts ? ('ts:' + ts) : '');
+                      andamentoFila = naFila;
                     }
                     continue;
                   }
-                  // Concluído E desta rodada (e do ID travado, se houver)
-                  const ops = tr.querySelector('td:last-child') || tr;
+                  // Concluída desta tentativa. Se a de cima ainda processa,
+                  // a de baixo pronta é baixada aqui (varredura segue).
+                  const anterior = !!(ts && minTs && ts < minTs);
+                  const linhasDoBody = [...tr.parentElement.querySelectorAll('tr')];
+                  const idx = linhasDoBody.indexOf(tr);
+                  const fixa = wrap.querySelector('.el-table__fixed-right .el-table__body');
+                  const trFixa = (fixa && idx >= 0) ? fixa.querySelectorAll('tr')[idx] : null;
+                  const ops = trFixa || tr.querySelector('td:last-child') || tr;
                   const btns = [...ops.querySelectorAll('button, a, i, span, .el-button, [class*=download], [class*=Download]')];
                   for (const b of btns) {
                     const t = limpar(
@@ -2249,12 +2404,12 @@ class AcoesAgingDetalhes:
                       || t.includes('el-icon-download')
                     ) {
                       b.click();
-                      return {ok:true, row: txt.slice(0,220), via:'btn_desta_export', ts, task_id: tid};
+                      return {ok:true, row: txt.slice(0,220), via: anterior ? 'btn_tentativa_anterior' : 'btn_desta_export', ts, task_id: tid};
                     }
                   }
                   if (btns.length) {
                     btns[0].click();
-                    return {ok:true, row: txt.slice(0,220), via:'first_op_desta_export', ts, task_id: tid};
+                    return {ok:true, row: txt.slice(0,220), via: anterior ? 'btn_tentativa_anterior' : 'first_op_desta_export', ts, task_id: tid};
                   }
                   return {ok:false, motivo:'sem_botao_baixar', first: txt.slice(0,220)};
                 }
@@ -2265,6 +2420,7 @@ class AcoesAgingDetalhes:
                     motivo:'aguardando_nova',
                     first: andamentoNovo,
                     task_id: andamentoTid,
+                    na_fila: andamentoFila,
                   };
                 }
                 return {
@@ -2279,6 +2435,7 @@ class AcoesAgingDetalhes:
                 min_ts,
                 fingerprints_antes,
                 tarefa_esperada,
+                piso_ts,
             )
             if info and info.get("task_id") and not tarefa_esperada:
                 tarefa_esperada = str(info.get("task_id") or "")
@@ -2289,8 +2446,65 @@ class AcoesAgingDetalhes:
                         "running",
                         f"Central: travado no ID da tarefa {tarefa_esperada}",
                     )
+            if info and info.get("na_fila"):
+                agora = time.time()
+                if fila_desde is None:
+                    fila_desde = agora
+                    self.log(
+                        "acao",
+                        "running",
+                        "Central: Na fila de vários usuários. "
+                        "Sem novo export; aguardando esta tarefa.",
+                    )
+                if agora - fila_desde >= fila_max_s:
+                    self.fechar_central_downloads()
+                    raise TimeoutError(
+                        f"Export de {min_iso} segue Na fila há "
+                        f"{fila_max_s:.0f}s. Não criei outra exportação."
+                    )
+                # A fila pode passar de 10 min. Enquanto o status for Na fila,
+                # o prazo não estoura e o ciclo não clica em Exportar de novo.
+                fim = agora + 60
+                relogio_processando = False
+            elif tarefa_esperada and fila_desde is not None and not relogio_processando:
+                fim = time.time() + timeout_s
+                relogio_processando = True
+                self.log(
+                    "acao",
+                    "running",
+                    "Central: saiu da fila. Aguardando concluir, sem novo export.",
+                )
+            elif tarefa_esperada and info and info.get("motivo") == "aguardando_nova":
+                agora = time.time()
+                if andamento_desde is None:
+                    andamento_desde = agora
+                    self.log(
+                        "acao",
+                        "running",
+                        "Central: tarefa em andamento. Aguardando concluir, sem novo export.",
+                    )
+                if agora - andamento_desde >= fila_max_s:
+                    self.fechar_central_downloads()
+                    raise TimeoutError(
+                        f"Export de {min_iso} segue em andamento há "
+                        f"{fila_max_s:.0f}s. Não criei outra exportação."
+                    )
+                fim = agora + 60
             if info and info.get("ok"):
-                self.log("acao", "ok", f"Download acionado (desta export): {info.get('row')}")
+                via = str(info.get("via") or "")
+                if "anterior" in via:
+                    self.log(
+                        "acao",
+                        "ok",
+                        "Download da tentativa anterior "
+                        f"(a de baixo já estava pronta): {info.get('row')}",
+                    )
+                else:
+                    self.log(
+                        "acao",
+                        "ok",
+                        f"Download acionado (desta export): {info.get('row')}",
+                    )
                 try:
                     path = self._esperar_arquivo_novo(staging, antes, timeout_s=180)
                 except DownloadInfraError:
@@ -2326,28 +2540,40 @@ class AcoesAgingDetalhes:
                 continue
 
             first = str((info or {}).get("first") or "")
-            # Export clicou mas nenhuma tarefa nova na Central → falha cedo
-            # (Mercado ficou 10min×3 só em "ignora antiga" sem Em andamento).
-            if (
+            # Export clicou e a tarefa desta rodada não apareceu.
+            # Vale para "sem linhas" e para "ignora antiga". Se já travou
+            # um ID em andamento, espera o prazo longo (timeout_s).
+            sem_tarefa = (
                 not tarefa_esperada
-                and info
+                and bool(info)
                 and info.get("motivo") == "aguardando_nova"
-                and first.lower().startswith("ignora antiga")
-            ):
+            )
+            if sem_tarefa:
                 if sem_tarefa_desde is None:
                     sem_tarefa_desde = time.time()
+                    self.log(
+                        "acao",
+                        "running",
+                        "Central sem tarefa nova. "
+                        f"Se continuar assim por {sem_tarefa_max_s:.0f}s, "
+                        "fecha e refaz consulta + exportar.",
+                    )
                 elif time.time() - sem_tarefa_desde >= sem_tarefa_max_s:
                     self.fechar_central_downloads()
+                    self.log(
+                        "acao",
+                        "error",
+                        "Central sem tarefa nova há "
+                        f"{sem_tarefa_max_s:.0f}s ({first or 'sem linhas'}). "
+                        "Refaz o processo.",
+                    )
                     raise TimeoutError(
                         f"Export de {min_iso} não gerou tarefa nova na Central "
-                        f"em {sem_tarefa_max_s:.0f}s (só linhas antigas). "
+                        f"em {sem_tarefa_max_s:.0f}s ({first or 'sem linhas'}). "
                         "Remonta e tenta de novo."
                     )
             else:
-                if tarefa_esperada or (
-                    first and not first.lower().startswith("ignora antiga")
-                ):
-                    sem_tarefa_desde = None
+                sem_tarefa_desde = None
 
             msg = f"Central: {info.get('motivo')} | {first}"
             if msg != ultimo_log:
@@ -2362,17 +2588,20 @@ class AcoesAgingDetalhes:
         )
 
     def _voltar_aba_jms(self) -> None:
-        """Fecha abas 502 / download e volta ao AgingReport.
+        """Fecha abas 502 / download e volta à URL deste relatório.
 
-        Caso comum: o Chrome navega a **mesma** aba para
-        ``pro-jmsbr-file...`` e cai em 502 Azure — aí não há outra aba
-        para fechar; precisa ``driver.get(AgingReport)`` de novo.
+        A URL esperada é ``url_tela`` (a taxa, por padrão). Pacote, ticket,
+        ressarcimento e conclusão apontam a deles: uma página que não é
+        AgingReport não é motivo para abrir a taxa.
         """
+        marca = marca_url(self.url_tela or self.URL)
         try:
             handles = list(self.driver.window_handles)
         except Exception:  # noqa: BLE001
+            self.garantir_url_tela()
             return
         if not handles:
+            self.garantir_url_tela()
             return
 
         def _eh_502(url: str, title: str, src: str) -> bool:
@@ -2392,7 +2621,7 @@ class AcoesAgingDetalhes:
             )
 
         manter: str | None = None
-        prefer_aging: str | None = None
+        prefer: str | None = None
         for h in list(handles):
             try:
                 self.driver.switch_to.window(h)
@@ -2408,8 +2637,8 @@ class AcoesAgingDetalhes:
                     if len(self.driver.window_handles) > 1:
                         self.driver.close()
                     continue
-                if "agingreport" in url or "businessindicatorindex" in url:
-                    prefer_aging = h
+                if marca and marca in url:
+                    prefer = h
                 if "jtjms-br.com" in url and manter is None:
                     manter = h
             except Exception:  # noqa: BLE001
@@ -2418,8 +2647,8 @@ class AcoesAgingDetalhes:
         try:
             restam = list(self.driver.window_handles)
             alvo = None
-            if prefer_aging and prefer_aging in restam:
-                alvo = prefer_aging
+            if prefer and prefer in restam:
+                alvo = prefer
             elif manter and manter in restam:
                 alvo = manter
             elif restam:
@@ -2436,20 +2665,25 @@ class AcoesAgingDetalhes:
             precisa_reabrir = (
                 _eh_502(url_agora, title_agora, src_agora)
                 or _eh_download_file(url_agora)
-                or "agingreport" not in url_agora
+                or not marca
+                or marca not in url_agora
             )
             if precisa_reabrir:
                 self.log(
                     "acao",
                     "running",
-                    "502/download tirou o foco — reabrindo AgingReport",
+                    f"Fora da URL deste relatório (esperava {marca}) — reabrindo",
                 )
-                self.abrir_tela()
+                self._reabrir_url_tela()
+            self.garantir_url_tela()
+        except RuntimeError:
+            raise
         except Exception:  # noqa: BLE001
             try:
-                self.abrir_tela()
+                self._reabrir_url_tela()
             except Exception:  # noqa: BLE001
                 pass
+            self.garantir_url_tela()
 
     def _detectar_502_no_browser(self) -> bool:
         """True se alguma aba mostra 502 Bad Gateway do download de arquivo."""

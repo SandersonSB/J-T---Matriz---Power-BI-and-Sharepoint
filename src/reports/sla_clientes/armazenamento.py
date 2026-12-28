@@ -30,6 +30,78 @@ _NOME_RE = re.compile(
 _EXT_PRESENTES = {"xlsx", "xls", "csv", "sem_dados"}
 
 
+class OrigemFiltroErro(RuntimeError):
+    """O xlsx não é do filtro que acabou de ser exportado.
+
+    Não pode cair no fallback do openpyxl: a planilha do JMS declara
+    dimensão A1 e o openpyxl só enxerga a coluna Data.
+    """
+
+
+_FILTROS_POR_ID = {f.id: f for f in FILTROS_SLA}
+_COLUNA_ORIGEM = "Nome da origem do pedido"
+_COLUNA_CLIENTE = "Código do cliente"
+
+
+def _filtro_taxa(filtro_id: str | None) -> FiltroSla | None:
+    if not filtro_id:
+        return None
+    return _FILTROS_POR_ID.get(filtro_id)
+
+
+def _texto_celula(valor: object) -> str:
+    if valor is None:
+        return ""
+    return " ".join(str(valor).casefold().split())
+
+
+def _origem_excluida_jt(filtro: FiltroSla, origem: str) -> bool:
+    if not origem:
+        return False
+    exatos = {_texto_celula(x) for x in (filtro.origem_todos_menos or ())}
+    if origem in exatos:
+        return True
+    for pedaco in filtro.origem_excluir_contem:
+        chave = _texto_celula(pedaco)
+        if chave and chave in origem:
+            return True
+    return False
+
+
+def _linha_do_filtro(filtro: FiltroSla, origem: str, cliente: str) -> bool:
+    """True se esta linha pode pertencer ao filtro. Célula vazia não condena."""
+    o = _texto_celula(origem)
+    c = _texto_celula(cliente)
+    if filtro.origem_vazia and filtro.cliente_codigo:
+        if not c:
+            return True
+        return c == _texto_celula(filtro.cliente_codigo)
+    if filtro.origem_todos_menos is not None:
+        return not _origem_excluida_jt(filtro, o)
+    if not o:
+        return True
+    esperadas = {_texto_celula(x) for x in (filtro.origens or ())}
+    if o not in esperadas:
+        return False
+    # Mercado e Mercado D2D saem os dois com origem MERCADO.
+    # O D2D é o cliente J0086031854. Essas linhas saem do arquivo do
+    # Mercado antes da gravação. Se ainda aparecer uma, o arquivo é do outro filtro.
+    if filtro.id == "mercado":
+        d2d = _FILTROS_POR_ID.get("mercado_d2d")
+        if d2d and d2d.cliente_codigo and c == _texto_celula(d2d.cliente_codigo):
+            return False
+    return True
+
+
+def _colunas_do_filtro(filtro: FiltroSla) -> tuple[bool, bool]:
+    """(precisa origem, precisa código do cliente)."""
+    if filtro.origem_vazia and filtro.cliente_codigo:
+        return False, True
+    if filtro.id == "mercado":
+        return True, True
+    return True, False
+
+
 def _validar_max_linhas() -> int:
     """Quantas linhas de data checar no xlsx (dia errado falha nas primeiras).
 
@@ -198,6 +270,66 @@ class ArmazenamentoSla:
                 )
         return movidos
 
+    def excluir_cliente_d2d(self, arquivo: Path) -> int:
+        """Tira do xlsx do Mercado as linhas do cliente do Mercado D2D.
+
+        Devolve quantas linhas saíram. Se o arquivo inteiro for esse cliente,
+        a exportação é do filtro 7 e não pode virar o dia do Mercado.
+        """
+        import pandas as pd
+
+        d2d = _FILTROS_POR_ID.get("mercado_d2d")
+        codigo = _texto_celula(d2d.cliente_codigo) if d2d and d2d.cliente_codigo else ""
+        if not codigo:
+            return 0
+        caminho = Path(arquivo)
+        livro = pd.ExcelFile(caminho, engine="calamine")
+        try:
+            aba = livro.sheet_names[0] if livro.sheet_names else "Sheet1"
+            quadro = pd.read_excel(livro, sheet_name=aba)
+        finally:
+            livro.close()
+        coluna = next(
+            (
+                nome
+                for nome in quadro.columns
+                if self._header_casa(nome, _COLUNA_CLIENTE)
+            ),
+            None,
+        )
+        if coluna is None:
+            return 0
+
+        def _e_d2d(valor: object) -> bool:
+            if valor is None:
+                return False
+            try:
+                if pd.isna(valor):
+                    return False
+            except (TypeError, ValueError):
+                pass
+            return _texto_celula(valor) == codigo
+
+        mascara = quadro[coluna].map(_e_d2d)
+        tiradas = int(mascara.sum())
+        if tiradas == 0:
+            return 0
+        resto = quadro.loc[~mascara]
+        if resto.empty:
+            raise OrigemFiltroErro(
+                f"FILTRO 6 – MERCADO não confere no arquivo {caminho.name}: "
+                f"as {tiradas} linhas são do cliente {d2d.cliente_codigo}. "
+                "A Central não separa o filtro; esta exportação é de outro."
+            )
+        tmp = caminho.with_name(caminho.stem + ".sem_d2d.xlsx")
+        try:
+            resto.to_excel(tmp, index=False, sheet_name=str(aba)[:31] or "Sheet1")
+            tmp.replace(caminho)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        return tiradas
+
     def registrar_download(
         self,
         filtro_id: str,
@@ -239,7 +371,9 @@ class ArmazenamentoSla:
             pass
         shutil.move(str(arquivo_baixado), str(destino))
         try:
-            self.validar_coluna_data(destino, dia, coluna=coluna)
+            self.validar_coluna_data(
+                destino, dia, coluna=coluna, filtro_id=filtro_id
+            )
         except Exception:
             # arquivo errado não pode ficar com o nome do dia
             try:
@@ -428,23 +562,37 @@ class ArmazenamentoSla:
 
     @classmethod
     def _escrever_marcador_data_ok(
-        cls, arquivo: Path, dia: date, *, linhas: int, coluna: str = "Data"
+        cls,
+        arquivo: Path,
+        dia: date,
+        *,
+        linhas: int,
+        coluna: str = "Data",
+        filtro_id: str | None = None,
     ) -> None:
         path = Path(arquivo)
         st = path.stat()
         marc = cls._marcador_data_ok(path)
-        marc.write_text(
+        texto = (
             f"dia={dia.isoformat()}\n"
             f"coluna={coluna}\n"
             f"size={st.st_size}\n"
             f"mtime_ns={st.st_mtime_ns}\n"
-            f"linhas={linhas}\n",
-            encoding="utf-8",
+            f"linhas={linhas}\n"
         )
+        filtro = _filtro_taxa(filtro_id)
+        if filtro is not None:
+            texto += f"origem=ok\nfiltro={filtro.id}\n"
+        marc.write_text(texto, encoding="utf-8")
 
     @classmethod
     def _ler_marcador_data_ok(
-        cls, arquivo: Path, dia: date, *, coluna: str = "Data"
+        cls,
+        arquivo: Path,
+        dia: date,
+        *,
+        coluna: str = "Data",
+        filtro_id: str | None = None,
     ) -> dict | None:
         """Retorna info do cache se o xlsx não mudou e o dia/coluna batem; senão None."""
         path = Path(arquivo)
@@ -463,6 +611,11 @@ class ArmazenamentoSla:
             # Marcadores antigos sem coluna= valem só para "Data"
             col_meta = meta.get("coluna") or "Data"
             if cls._norm_header(col_meta) != cls._norm_header(coluna):
+                return None
+            filtro = _filtro_taxa(filtro_id)
+            if filtro is not None and (
+                meta.get("origem") != "ok" or meta.get("filtro") != filtro.id
+            ):
                 return None
             if meta.get("size") != str(st.st_size):
                 return None
@@ -488,7 +641,12 @@ class ArmazenamentoSla:
 
     @classmethod
     def _validar_coluna_data_xml(
-        cls, path: Path, dia_esperado: date, *, coluna: str = "Data"
+        cls,
+        path: Path,
+        dia_esperado: date,
+        *,
+        coluna: str = "Data",
+        filtro_id: str | None = None,
     ) -> dict:
         """Validação rápida: stream do XML (para cedo; não lê o xlsx inteiro)."""
         import re
@@ -552,10 +710,19 @@ class ArmazenamentoSla:
                         texts = [t.text or "" for t in si.findall(".//a:t", ns)]
                         shared.append("".join(texts))
 
+            filtro = _filtro_taxa(filtro_id)
+            precisa_origem, precisa_cliente = (
+                _colunas_do_filtro(filtro) if filtro is not None else (False, False)
+            )
             data_col: int | None = None
+            origem_col: int | None = None
+            cliente_col: int | None = None
             linhas = 0
             datas_ok = 0
             estranhas: dict[str, int] = {}
+            origens_vistas = 0
+            clientes_vistos = 0
+            origem_ruim = ""
             alvo_h = cls._norm_header(coluna)
             parado = False
 
@@ -572,9 +739,12 @@ class ArmazenamentoSla:
                             texto = cell_valor(c, shared)
                             if texto is None:
                                 continue
-                            if cls._header_casa(texto, coluna):
+                            if data_col is None and cls._header_casa(texto, coluna):
                                 data_col = ci if ci >= 0 else 0
-                                break
+                            if precisa_origem and cls._header_casa(texto, _COLUNA_ORIGEM):
+                                origem_col = ci
+                            if precisa_cliente and cls._header_casa(texto, _COLUNA_CLIENTE):
+                                cliente_col = ci
                         if data_col is None and (
                             rnum == "1" or rnum is None
                         ):
@@ -585,6 +755,17 @@ class ArmazenamentoSla:
                                 raise RuntimeError(
                                     f"Coluna {coluna!r} não encontrada em {path.name}"
                                 )
+                        if data_col is not None and filtro is not None:
+                            if precisa_origem and origem_col is None:
+                                elem.clear()
+                                raise OrigemFiltroErro(
+                                    f"Coluna {_COLUNA_ORIGEM!r} não encontrada em {path.name}"
+                                )
+                            if precisa_cliente and cliente_col is None:
+                                elem.clear()
+                                raise OrigemFiltroErro(
+                                    f"Coluna {_COLUNA_CLIENTE!r} não encontrada em {path.name}"
+                                )
                         elem.clear()
                         continue
 
@@ -592,34 +773,56 @@ class ArmazenamentoSla:
                         elem.clear()
                         continue
 
+                    valor_data = None
+                    valor_origem = ""
+                    valor_cliente = ""
                     for c in cells:
                         ref = c.get("r") or ""
-                        ci = col_idx(ref) if ref else data_col
-                        if ci != data_col:
+                        ci = col_idx(ref) if ref else -1
+                        if ci != data_col and ci != origem_col and ci != cliente_col:
                             continue
                         valor = cell_valor(c, shared)
-                        if valor is None:
-                            continue
-                        if (
-                            isinstance(valor, str)
-                            and cls._norm_header(valor) == alvo_h
-                        ):
-                            continue
-                        d = cls._parse_celula_data(valor)
-                        if d is None:
-                            continue
-                        linhas += 1
-                        if d == dia_esperado:
-                            datas_ok += 1
-                        else:
-                            chave = d.isoformat()
-                            estranhas[chave] = estranhas.get(chave, 0) + 1
-                            if sum(estranhas.values()) >= 3:
-                                parado = True
-                                break
-                        if linhas >= max_linhas:
+                        if ci == data_col:
+                            valor_data = valor
+                        elif ci == origem_col and valor is not None:
+                            valor_origem = str(valor)
+                        elif ci == cliente_col and valor is not None:
+                            valor_cliente = str(valor)
+                    if valor_data is None:
+                        elem.clear()
+                        continue
+                    if (
+                        isinstance(valor_data, str)
+                        and cls._norm_header(valor_data) == alvo_h
+                    ):
+                        elem.clear()
+                        continue
+                    d = cls._parse_celula_data(valor_data)
+                    if d is None:
+                        elem.clear()
+                        continue
+                    linhas += 1
+                    if valor_origem.strip():
+                        origens_vistas += 1
+                    if valor_cliente.strip():
+                        clientes_vistos += 1
+                    if filtro is not None and not _linha_do_filtro(
+                        filtro, valor_origem, valor_cliente
+                    ):
+                        origem_ruim = (
+                            f"origem={valor_origem.strip() or '-'} "
+                            f"cliente={valor_cliente.strip() or '-'}"
+                        )
+                        parado = True
+                    if d == dia_esperado:
+                        datas_ok += 1
+                    else:
+                        chave = d.isoformat()
+                        estranhas[chave] = estranhas.get(chave, 0) + 1
+                        if sum(estranhas.values()) >= 3:
                             parado = True
-                            break
+                    if linhas >= max_linhas:
+                        parado = True
                     elem.clear()
                     if parado:
                         break
@@ -636,12 +839,27 @@ class ArmazenamentoSla:
                 "aviso": "sem_linhas_com_data",
                 "via": "xml",
             }
+        if filtro is not None and origem_ruim:
+            raise OrigemFiltroErro(
+                f"{filtro.nome_log} não confere no arquivo {path.name}: "
+                f"visto {origem_ruim!r}. "
+                "A Central não separa o filtro; esta exportação é de outro."
+            )
         if estranhas:
             amostra = sorted(estranhas.items(), key=lambda x: -x[1])[:8]
             raise RuntimeError(
                 f"Coluna {coluna!r} != nome do arquivo ({dia_esperado.isoformat()}): "
                 f"{datas_ok}/{linhas} ok; outras={amostra} arquivo={path.name}"
             )
+        if filtro is not None:
+            if precisa_origem and origens_vistas == 0:
+                raise OrigemFiltroErro(
+                    f"{filtro.nome_log}: coluna {_COLUNA_ORIGEM!r} sem valor em {path.name}"
+                )
+            if precisa_cliente and clientes_vistos == 0:
+                raise OrigemFiltroErro(
+                    f"{filtro.nome_log}: coluna {_COLUNA_CLIENTE!r} sem valor em {path.name}"
+                )
         return {
             "ok": True,
             "linhas": linhas,
@@ -660,11 +878,13 @@ class ArmazenamentoSla:
         *,
         forcar: bool = False,
         coluna: str = "Data",
+        filtro_id: str | None = None,
     ) -> dict:
         """Garante que a coluna ``coluna`` do xlsx só contém ``dia_esperado``.
 
         Default ``coluna='Data'`` (Aging). Pacote problemático usa
-        ``coluna='data de registro'``.
+        ``coluna='data de registro'``. Nos 8 filtros da taxa, ``filtro_id``
+        também confere a origem do pedido (e o cliente, no Mercado D2D).
         """
         path = Path(arquivo)
         suf = path.suffix.lower()
@@ -683,12 +903,18 @@ class ArmazenamentoSla:
                 )
 
         if not forcar:
-            cached = cls._ler_marcador_data_ok(path, dia_esperado, coluna=coluna)
+            cached = cls._ler_marcador_data_ok(
+                path, dia_esperado, coluna=coluna, filtro_id=filtro_id
+            )
             if cached:
                 return cached
 
         try:
-            info = cls._validar_coluna_data_xml(path, dia_esperado, coluna=coluna)
+            info = cls._validar_coluna_data_xml(
+                path, dia_esperado, coluna=coluna, filtro_id=filtro_id
+            )
+        except OrigemFiltroErro:
+            raise
         except Exception as exc_xml:  # noqa: BLE001
             import warnings
 
@@ -767,6 +993,7 @@ class ArmazenamentoSla:
             dia_esperado,
             linhas=int(info.get("linhas") or 0),
             coluna=coluna,
+            filtro_id=filtro_id,
         )
         return info
 
@@ -802,7 +1029,9 @@ class ArmazenamentoSla:
         com_cache: list[tuple[date, Path]] = []
         sem_cache: list[tuple[date, Path]] = []
         for dia, caminho in presentes:
-            if self._ler_marcador_data_ok(caminho, dia, coluna=coluna):
+            if self._ler_marcador_data_ok(
+                caminho, dia, coluna=coluna, filtro_id=filtro_id
+            ):
                 com_cache.append((dia, caminho))
             else:
                 sem_cache.append((dia, caminho))
@@ -835,7 +1064,9 @@ class ArmazenamentoSla:
                     f"{caminho.name} …",
                 )
             try:
-                info = self.validar_coluna_data(caminho, dia, coluna=coluna)
+                info = self.validar_coluna_data(
+                    caminho, dia, coluna=coluna, filtro_id=filtro_id
+                )
                 ok_n += 1
                 if log is not None:
                     log(

@@ -17,6 +17,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.remote.webdriver import WebDriver
 
 from src.reports.sla_clientes.acoes import AcoesAgingDetalhes, DownloadInfraError
+from src.reports.sla_clientes.abrir_tela_util import abrir_url_aguardar_form
 from src.reports.sla_clientes.campos import CampoNaoEncontrado
 from src.reports.sla_clientes.conclusao_sistema.campos import (
     CATALOGO,
@@ -49,22 +50,18 @@ class AcoesConclusaoSistema:
         self.driver = driver
         self.log = log or _noop
         self._central = AcoesAgingDetalhes(driver, log=self.log)
+        self._central.definir_url_tela(self.URL, reabrir=self.abrir_tela)
 
     def configurar_download_dir(self, pasta) -> None:
         self._central.configurar_download_dir(pasta)
 
     def abrir_tela(self) -> None:
-        self.log("acao", "running", "Abrindo Consulta sobre a conclusão do sistema")
-        self.driver.get(self.URL)
-        time.sleep(2.5)
-        for _ in range(25):
-            n = self.driver.execute_script(
-                "return document.querySelectorAll('.el-form-item').length"
-            )
-            if n and int(n) > 0:
-                break
-            time.sleep(0.4)
-        self.log("acao", "ok", "Tela carregada")
+        abrir_url_aguardar_form(
+            self.driver,
+            self.URL,
+            log=self.log,
+            titulo="Consulta sobre a conclusão do sistema",
+        )
 
     def dump_tela(self) -> dict[str, Any]:
         dump = self.driver.execute_script(DUMP_JS)
@@ -580,13 +577,16 @@ class AcoesConclusaoSistema:
             or "starttime" in err.casefold()
         ):
             raise RuntimeError(f"Consultar rejeitou data (formato): {err[:240]}")
-        if not self._grid_tem_linhas():
-            self.log("acao", "running", "Grade vazia após Consultar — tentando de novo")
+        tem = self._grid_tem_linhas()
+        tentativa = 1
+        while not tem and tentativa < 5:
+            tentativa += 1
+            self.log("acao", "running", f"Grade vazia após Consultar — consulta {tentativa}/5")
             self._clicar_botao("consultar", "query", campo_id="btn_consultar")
             time.sleep(0.8)
             self._aguardar_loading()
             self._fechar_alerta_erro()
-        tem = self._grid_tem_linhas()
+            tem = self._grid_tem_linhas()
         self.log(
             "acao",
             "ok" if tem else "running",
@@ -609,17 +609,31 @@ class AcoesConclusaoSistema:
     def snapshot_central(self) -> list[str]:
         return self._central._snapshot_central_detalhes(CENTRAL_NOME)  # noqa: SLF001
 
-    def aguardar_e_baixar(self, *, staging, exportado_em: datetime, linhas_antes: list[str]):
+    def aguardar_e_baixar(
+        self,
+        *,
+        staging,
+        exportado_em: datetime,
+        linhas_antes: list[str],
+        aceitar_desde: datetime | None = None,
+    ):
         return self._central.aguardar_e_baixar(
             staging=staging,
             nome_contem=CENTRAL_NOME,
             exportado_em=exportado_em,
             linhas_antes=linhas_antes,
+            aceitar_desde=aceitar_desde,
             timeout_s=600,
         )
 
     def fechar_central_downloads(self) -> None:
         self._central.fechar_central_downloads()
+
+    def garantir_url(self) -> None:
+        """Não preenche filtro se o Chrome estiver na tela de outro relatório."""
+        self._central.driver = self.driver
+        self._central.definir_url_tela(self.URL, reabrir=self.abrir_tela)
+        self._central.garantir_url_tela()
 
     def voltar_aba_jms(self) -> None:
         """Fecha Central/abas ruins e reabre ESTA tela (não AgingReport)."""
@@ -627,11 +641,9 @@ class AcoesConclusaoSistema:
             self.fechar_central_downloads()
         except Exception:  # noqa: BLE001
             pass
-        try:
-            self._central._voltar_aba_jms()  # noqa: SLF001
-        except Exception:  # noqa: BLE001
-            pass
-        self.abrir_tela()
+        self._central.definir_url_tela(self.URL, reabrir=self.abrir_tela)
+        self._central._voltar_aba_jms()  # noqa: SLF001
+        self.garantir_url()
 
 
 __all__ = [

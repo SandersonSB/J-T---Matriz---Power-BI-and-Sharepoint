@@ -42,6 +42,7 @@ class SlaClientesPacoteProblematico(BaseReport):
         self._acoes: AcoesPacoteProblematico | None = None
         self._checkpoint_path = self.output_dir / "execucao_checkpoint.json"
         self._dias_desde_ping = 0
+        self._tela_aberta = False
 
     def _log(self, step: str, status: str, message: str = "") -> None:
         print(f"[pacote_problematico] {step}={status} {message}".strip(), flush=True)
@@ -59,7 +60,18 @@ class SlaClientesPacoteProblematico(BaseReport):
         assert self.driver is not None
         self._acoes = AcoesPacoteProblematico(self.driver, log=self._log)
         self._acoes.configurar_download_dir(self.store.staging_dir)
+        # Não abre JMS aqui: se a janela já estiver completa, download só audita disco.
+        self._tela_aberta = False
+
+    def _garantir_tela(self) -> None:
+        if self._tela_aberta:
+            return
+        assert self._acoes is not None
+        self._acoes.driver = self.driver
+        self._acoes._central.driver = self.driver  # noqa: SLF001
+        self._acoes.configurar_download_dir(self.store.staging_dir)
         self._acoes.abrir_tela()
+        self._tela_aberta = True
 
     def _salvar_checkpoint(self, estado: dict[str, Any]) -> None:
         estado = dict(estado)
@@ -106,17 +118,15 @@ class SlaClientesPacoteProblematico(BaseReport):
         self._log("sessao", "running", "Sessão caiu — relogando")
         self.login.garantir_sessao()
         self.driver = self.login.obter_driver()
-        assert self._acoes is not None
-        self._acoes.driver = self.driver
-        self._acoes._central.driver = self.driver  # noqa: SLF001
-        self._acoes.configurar_download_dir(self.store.staging_dir)
-        self._acoes.abrir_tela()
+        self._tela_aberta = False
+        self._garantir_tela()
         self._dias_desde_ping = 0
         self._log("sessao", "ok", "Sessão ok — tela reaberta")
         return True
 
     def _baixar_um(self, dia: date, *, filtro_ja_montado: bool = False) -> dict[str, Any]:
         assert self._acoes is not None
+        self._garantir_tela()
         try:
             max_ciclo = max(1, int(os.getenv("SLA_CICLO_TENTATIVAS", "3") or "3"))
         except ValueError:
@@ -125,8 +135,10 @@ class SlaClientesPacoteProblematico(BaseReport):
         ultimo: Exception | None = None
         # Mesmo processo do taxa: 1º dia monta filtro; dias seguintes só datas.
         usar_somente_datas = filtro_ja_montado
+        primeira_export: datetime | None = None
         for ciclo in range(1, max_ciclo + 1):
             try:
+                self._acoes.garantir_url()
                 if ciclo > 1:
                     self._log(
                         "filtro",
@@ -170,10 +182,13 @@ class SlaClientesPacoteProblematico(BaseReport):
                 # Snapshot Central ANTES do Export — igual taxa (não pega dia anterior)
                 linhas_antes = self._acoes.snapshot_central()
                 exportado_em = self._acoes.exportar()
+                if primeira_export is None:
+                    primeira_export = exportado_em
                 arquivo = self._acoes.aguardar_e_baixar(
                     staging=self.store.staging_dir,
                     exportado_em=exportado_em,
                     linhas_antes=linhas_antes,
+                    aceitar_desde=primeira_export,
                 )
                 self.store.validar_arquivo_baixado(arquivo)
                 destino = self.store.registrar_download(
@@ -284,6 +299,12 @@ class SlaClientesPacoteProblematico(BaseReport):
             "ok",
             f"Faltam {len(faltando)} dia(s) para {FILTRO_ID}",
         )
+        if not faltando:
+            self._log(
+                "plano",
+                "ok",
+                "Janela completa nesta etapa — sem abrir JMS (só disco)",
+            )
 
         execucoes: list[dict[str, Any]] = []
         sem_dados: list[dict[str, Any]] = []

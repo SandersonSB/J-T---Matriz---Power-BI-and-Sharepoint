@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from src.auth import LoginJms
 from src.reports import REPORT_REGISTRY, BaseReport
+from src.reports.base import ReiniciarSessao
 
 from .logger import RunLogger
 from .runner import ReportRunner
+from .situacoes import abertas, quadro
 
 
 class Orquestrador:
@@ -184,6 +188,67 @@ class Orquestrador:
             else:
                 login.fechar()
 
+    def _registrar_quadro(self, logger: RunLogger, momento: str) -> list[str]:
+        """Escreve a situação de cada relatório. Devolve as que ainda estão abertas."""
+        try:
+            linhas = quadro(self.data_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.log(
+                report="orquestrador",
+                step="quadro",
+                status="error",
+                message=f"Não li a situação dos relatórios: {exc}",
+            )
+            return []
+        abertas_agora = abertas(linhas)
+        logger.log(
+            report="orquestrador",
+            step="quadro",
+            status="ok",
+            message=f"Situação dos relatórios — {momento}",
+        )
+        for item in linhas:
+            logger.log(
+                report="orquestrador",
+                step="quadro",
+                status="running" if item.aberta else "ok",
+                message=item.texto,
+            )
+        if abertas_agora and momento == "no fim":
+            logger.log(
+                report="orquestrador",
+                step="quadro",
+                status="error",
+                message=(
+                    "A execução não fecha: ainda há relatório aberto. "
+                    + " | ".join(abertas_agora[:8])
+                ),
+            )
+        return abertas_agora
+
+    def _parar_fila(self, name: str, logger: RunLogger) -> bool:
+        """Central já concluiu e o arquivo não entrou: não abre o próximo relatório."""
+        if name not in {"sla_shein_entregas", "sla_shein_entregas_colher"}:
+            return False
+        try:
+            textos = abertas(quadro(self.data_dir))
+        except Exception:  # noqa: BLE001
+            return False
+        concluido = [texto for texto in textos if "Central concluído, falta baixar" in texto]
+        if not concluido:
+            return False
+        logger.log(
+            report="orquestrador",
+            step="quadro",
+            status="error",
+            message=(
+                "A Central já concluiu e o arquivo não entrou. "
+                "Não sigo para o próximo relatório. "
+                + concluido[0]
+            ),
+        )
+        return True
+
     def run(
         self,
         force_reports: list[str] | None = None,
@@ -209,6 +274,7 @@ class Orquestrador:
                 "when": now.isoformat(timespec="seconds"),
             },
         )
+        self._registrar_quadro(logger, "antes de começar")
 
         results: dict[str, str] = {}
         if not names:
@@ -262,22 +328,205 @@ class Orquestrador:
                 )
 
             runner = ReportRunner(logger)
-            for name in names:
+            sessao_viva = True
+
+            def _relogar() -> bool:
+                nonlocal sessao_viva
+                if login is None:
+                    return False
                 try:
-                    report = self._build_report(name)
-                    setattr(report, "_run_logger", logger)
-                    if login is not None and report.requires_login:
-                        report.set_sessao(login)
-                    results[name] = runner.execute(report)
-                except Exception as exc:  # noqa: BLE001
-                    overall = "error"
-                    results[name] = "error"
+                    if login.esta_logado():
+                        login.sair()
+                    login.entrar()
+                except Exception as login_exc:  # noqa: BLE001
+                    sessao_viva = False
+                    logger.log(
+                        report="orquestrador",
+                        step="login",
+                        status="error",
+                        message=(
+                            "Login não voltou depois do reinício "
+                            f"({type(login_exc).__name__}: {login_exc}). "
+                            "O horário das bipagens não foi gravado e não conto como grade vazia."
+                        ),
+                    )
+                    return False
+                sessao_viva = True
+                try:
+                    pos = login.preparar_pos_login()
+                    logger.log(
+                        report="orquestrador",
+                        step="pos_login",
+                        status="ok",
+                        message=(
+                            f"Recomeçou. Idioma/URL ok idioma={pos.get('idioma')} "
+                            f"url={pos.get('url_sucesso')}"
+                        ),
+                    )
+                except Exception as pos_exc:  # noqa: BLE001
+                    logger.log(
+                        report="orquestrador",
+                        step="pos_login",
+                        status="error",
+                        message=str(pos_exc),
+                    )
+                return True
+
+            def _ficar_na_coleta(name: str, report: BaseReport) -> bool:
+                """Ocupado ou login caído não encerra a coleta. Retoma da última fatia."""
+                try:
+                    espera = max(
+                        60.0,
+                        float(os.getenv("SHEIN_CENTRAL_ESPERA_S", "10800") or "10800"),
+                    )
+                except ValueError:
+                    espera = 10800.0
+                limite = time.time() + espera
+                rodada = 0
+                _relogar()
+                while time.time() < limite:
+                    rodada += 1
+                    if not sessao_viva:
+                        falta = max(0, int(limite - time.time()))
+                        logger.log(
+                            report=name,
+                            step="reinicio",
+                            status="running",
+                            message=(
+                                f"Login não voltou. Espero 60s e tento de novo ({rodada}). "
+                                f"Até {falta // 60} min. O horário não foi dado como vazio."
+                            ),
+                        )
+                        time.sleep(min(60.0, max(1.0, limite - time.time())))
+                        if time.time() >= limite or not _relogar():
+                            continue
                     logger.log(
                         report=name,
-                        step="orquestrador",
-                        status="error",
-                        message=str(exc),
+                        step="reinicio",
+                        status="running",
+                        message=(
+                            f"Coleta das bipagens de novo ({rodada}), "
+                            "a partir da última fatia gravada."
+                        ),
                     )
+                    try:
+                        if login is not None:
+                            report.set_sessao(login)
+                        results[name] = runner.execute(report)
+                        if results[name] == "ok":
+                            return True
+                        logger.log(
+                            report=name,
+                            step="reinicio",
+                            status="running",
+                            message="A coleta não fechou o dia. Tento o horário de novo.",
+                        )
+                        time.sleep(30)
+                    except ReiniciarSessao as de_novo:
+                        logger.log(
+                            report=name,
+                            step="reinicio",
+                            status="running",
+                            message=str(de_novo),
+                        )
+                        _relogar()
+                results[name] = "error"
+                logger.log(
+                    report=name,
+                    step="reinicio",
+                    status="error",
+                    message=(
+                        "O horário continua pendente depois da espera. "
+                        "Não marquei como grade vazia."
+                    ),
+                )
+                return False
+
+            while True:
+                recomecar = False
+                for name in names:
+                    try:
+                        report = self._build_report(name)
+                        setattr(report, "_run_logger", logger)
+                        if not sessao_viva and report.requires_login:
+                            overall = "error"
+                            results[name] = "error"
+                            logger.log(
+                                report=name,
+                                step="reinicio",
+                                status="error",
+                                message=(
+                                    "Sessão JMS não voltou. Este relatório fica "
+                                    "para a próxima execução."
+                                ),
+                            )
+                            continue
+                        if login is not None and report.requires_login:
+                            report.set_sessao(login)
+                        results[name] = runner.execute(report)
+                        if results[name] == "error" and self._parar_fila(name, logger):
+                            overall = "error"
+                            break
+                    except ReiniciarSessao as exc:
+                        logger.log(
+                            report=name,
+                            step="reinicio",
+                            status="running",
+                            message=str(exc),
+                        )
+                        colher_depois = (
+                            name != "sla_shein_entregas_colher"
+                            and "sla_shein_entregas_colher" in names
+                        )
+                        if colher_depois and _relogar():
+                            results[name] = "cedeu"
+                            logger.log(
+                                report=name,
+                                step="reinicio",
+                                status="ok",
+                                message=(
+                                    "Consulta ocupada. Gestão, Handover e SLA Clientes "
+                                    "vão na frente. A coleta do fim retoma este horário. "
+                                    "Nada deste intervalo foi gravado."
+                                ),
+                            )
+                            continue
+                        if not _ficar_na_coleta(name, report):
+                            overall = "error"
+                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        overall = "error"
+                        results[name] = "error"
+                        logger.log(
+                            report=name,
+                            step="orquestrador",
+                            status="error",
+                            message=str(exc),
+                        )
+                if not recomecar:
+                    try:
+                        bipagens_abertas = [
+                            texto
+                            for texto in abertas(quadro(self.data_dir))
+                            if texto.startswith("bipagens")
+                        ]
+                    except Exception:  # noqa: BLE001
+                        bipagens_abertas = []
+                    if bipagens_abertas:
+                        logger.log(
+                            report="orquestrador",
+                            step="quadro",
+                            status="running",
+                            message=(
+                                "Bipagens ainda abertas. Não encerro. "
+                                "A coleta reabre a URL e segue. "
+                                + " | ".join(bipagens_abertas)
+                            ),
+                        )
+                        names = ["sla_shein_entregas_colher"]
+                        time.sleep(5)
+                        continue
+                    break
         except Exception as exc:  # noqa: BLE001
             overall = "error"
             logger.log(
@@ -299,10 +548,16 @@ class Orquestrador:
 
         if any(status == "error" for status in results.values()):
             overall = "error"
+        abertas_fim = self._registrar_quadro(logger, "no fim")
+        if abertas_fim:
+            overall = "error"
 
+        fim = f"Resultados: {results}"
+        if abertas_fim:
+            fim += " Ainda aberto: " + " | ".join(abertas_fim[:6])
         logger.end_run(
             status=overall,
-            message=f"Resultados: {results}",
+            message=fim,
         )
         self.ultimo_log_txt = getattr(logger, "human_path", None)
         if self.ultimo_log_txt:

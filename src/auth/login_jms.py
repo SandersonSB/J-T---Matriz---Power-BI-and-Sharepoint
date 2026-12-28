@@ -248,6 +248,11 @@ class LoginJms:
     def _garantir_tela_util(self) -> None:
         assert self.driver is not None
         self.driver.set_page_load_timeout(self.timeout_s)
+        # Evita script timeout longo/travado em telas Element UI lentas
+        try:
+            self.driver.set_script_timeout(max(30, int(self.timeout_s)))
+        except Exception:  # noqa: BLE001
+            pass
         url = (self.driver.current_url or "").lower()
         if "/login" in url or "jtjms" not in url:
             self._log("abrir_pagina", "running", f"Acessando {self.LOGIN_URL}")
@@ -335,28 +340,58 @@ class LoginJms:
         self._garantir_tela_util()
         return self.driver
 
-    def _preencher_campo(self, selector: str, valor: str) -> None:
-        """Preenche input do Element UI/Vue com setter nativo + digitação."""
-        from selenium.webdriver.common.action_chains import ActionChains
-        from selenium.webdriver.common.keys import Keys
-
+    def _afastar_captcha_para_digitar(self) -> None:
+        """O quebra-cabeça cobre a senha e o clique não chega no campo."""
+        if not self._tem_captcha():
+            return
+        self._log(
+            "captcha",
+            "running",
+            "Captcha cobrindo o formulário — fechando para digitar usuário e senha",
+        )
         driver = self.obter_driver()
-        campo = self._wait().until(EC.visibility_of_element_located((By.CSS_SELECTOR, selector)))
-        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", campo)
-        ActionChains(driver).move_to_element(campo).click().perform()
-        campo.send_keys(Keys.CONTROL, "a")
-        campo.send_keys(Keys.BACKSPACE)
-
-        # Digita caractere a caractere para o Vue capturar
-        for char in valor:
-            campo.send_keys(char)
-            time.sleep(0.02)
-
-        # Força binding Vue 2 / Element UI
         driver.execute_script(
+            """
+            const popup = document.querySelector(
+              '#tcaptcha_transform_dy, .tencent-captcha-dy__content, .tencent-captcha-dy__wrapper'
+            );
+            const raiz = popup || document;
+            const btn = raiz.querySelector(
+              '[class*="close"], [aria-label*="fechar" i], [aria-label*="close" i], [title*="关闭"]'
+            );
+            if (btn) btn.click();
+            """
+        )
+        time.sleep(0.4)
+        if self._tem_captcha():
+            from selenium.webdriver.common.keys import Keys
+
+            try:
+                driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.3)
+
+    def _campo_visivel(self, selector: str):
+        driver = self.obter_driver()
+        fim = time.time() + min(self.timeout_s, 20)
+        while time.time() < fim:
+            for el in driver.find_elements(By.CSS_SELECTOR, selector):
+                try:
+                    if el.is_displayed() and el.is_enabled():
+                        return el
+                except Exception:  # noqa: BLE001
+                    continue
+            time.sleep(0.2)
+        raise TimeoutException(f"Campo não visível: {selector}")
+
+    def _definir_valor_vue(self, campo, valor: str) -> None:
+        self.obter_driver().execute_script(
             """
             const el = arguments[0];
             const value = arguments[1];
+            el.removeAttribute('readonly');
+            el.focus();
             const proto = window.HTMLInputElement.prototype;
             const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
             if (descriptor && descriptor.set) {
@@ -364,13 +399,45 @@ class LoginJms:
             } else {
               el.value = value;
             }
-            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
             el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
             """,
             campo,
             valor,
         )
+
+    def _preencher_campo(self, selector: str, valor: str) -> None:
+        """Preenche input do Element UI/Vue mesmo com o captcha por cima."""
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.keys import Keys
+
+        self._afastar_captcha_para_digitar()
+        driver = self.obter_driver()
+        campo = self._campo_visivel(selector)
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block: 'center'}); arguments[0].focus();",
+            campo,
+        )
+        try:
+            ActionChains(driver).move_to_element(campo).click().perform()
+            campo.send_keys(Keys.CONTROL, "a")
+            campo.send_keys(Keys.BACKSPACE)
+            for char in valor:
+                campo.send_keys(char)
+                time.sleep(0.02)
+        except Exception:  # noqa: BLE001
+            pass
+
+        self._definir_valor_vue(campo, valor)
+        atual = campo.get_attribute("value") or ""
+        if len(atual) != len(valor):
+            self._definir_valor_vue(campo, valor)
+            atual = campo.get_attribute("value") or ""
+        if len(atual) != len(valor):
+            raise TimeoutException(
+                f"Campo não ficou com {len(valor)} caracteres (ficou {len(atual)})"
+            )
 
     def digitar_usuario(self) -> None:
         """Localiza o campo de usuário e digita o código do funcionário."""
@@ -384,7 +451,7 @@ class LoginJms:
         self._validar_credenciais()
         self._log("digitar_senha", "running", "Digitando senha")
         self._preencher_campo(self.SELECTOR_SENHA, self.senha)
-        self._log("digitar_senha", "ok", "Senha preenchida")
+        self._log("digitar_senha", "ok", f"Senha preenchida ({len(self.senha)} caracteres)")
 
     def clicar_login(self) -> None:
         """Clica no botão Entrar / 登录."""
@@ -475,6 +542,94 @@ class LoginJms:
                         continue
         return False
 
+    def _texto_visivel(self) -> str:
+        try:
+            texto = self.obter_driver().execute_script(
+                "return (document.body && document.body.innerText) || ''"
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+        return texto or ""
+
+    def _tem_verificacao_email(self) -> bool:
+        """Tela do link de e-mail que abre depois do captcha.
+
+        Hoje esse passo é manual. Não confundir com o quebra-cabeça.
+        """
+        if self._tem_captcha():
+            return False
+        try:
+            url = (self.obter_driver().current_url or "").lower()
+        except Exception:  # noqa: BLE001
+            url = ""
+        texto = self._texto_visivel().lower()
+        fortes = (
+            "verificação de e-mail",
+            "verificacao de e-mail",
+            "verifique seu e-mail",
+            "verifique o e-mail",
+            "verifique seu email",
+            "link de verificação",
+            "link de verificacao",
+            "邮箱验证",
+            "验证邮箱",
+            "邮件验证",
+            "邮箱链接",
+            "email verification",
+            "verify your email",
+            "verify your e-mail",
+        )
+        if any(marca in texto or marca in url for marca in fortes):
+            return True
+        # Só depois do captcha: a tela de login também pode citar e-mail no rodapé.
+        if not self._captcha_auto_tentado:
+            return False
+        tem_email = any(marca in texto for marca in ("e-mail", "email", "邮箱", "邮件"))
+        tem_acao = any(
+            marca in texto for marca in ("link", "链接", "clique", "点击", "verifique", "verif")
+        )
+        return tem_email and tem_acao
+
+    def _aguardar_email_manual(self) -> bool | None:
+        """Espera a pessoa concluir o e-mail. Não recarrega a página.
+
+        True: entrou no sistema. False: a tela sumiu e ainda está no login.
+        None: o tempo acabou e a tela de e-mail continua aberta.
+        """
+        self._log(
+            "email",
+            "running",
+            "Verificação de e-mail na tela. Hoje é manual: conclua no Chrome. "
+            "O programa espera sem recarregar o login.",
+        )
+        print(
+            "\n>>> Verificação de e-mail aberta.\n"
+            ">>> Conclua no Chrome (abra o link do e-mail). Hoje esse passo é manual.\n"
+            ">>> O programa espera e segue sozinho quando essa tela sair.\n"
+        )
+        fim = time.time() + 600
+        while time.time() < fim:
+            self._tratar_dialogos()
+            if self._tem_verificacao_email():
+                time.sleep(1.0)
+                continue
+            url = self.obter_driver().current_url or ""
+            if "/login" not in url:
+                self._log("email", "ok", f"Verificação de e-mail concluída. URL: {url}")
+                return True
+            self._log(
+                "email",
+                "running",
+                "A tela de e-mail fechou e o login ainda não entrou",
+            )
+            return False
+        self._log(
+            "email",
+            "error",
+            "Tempo esgotado na verificação de e-mail. A página não foi recarregada.",
+        )
+        return None
+
     def _resolver_captcha_automatico(self) -> bool:
         """Tenta encaixar a peça do Tencent sozinho."""
         from src.auth.captcha_tencent import CaptchaTencent
@@ -506,38 +661,86 @@ class LoginJms:
             self._log(
                 "captcha",
                 "error",
-                "Captcha automático falhou — resolva manualmente no Chrome se ainda estiver aberto",
-            )
-            print(
-                "\n>>> CAPTCHA automático falhou.\n"
-                ">>> Se o quebra-cabeça ainda estiver na tela, arraste manualmente.\n"
+                "Captcha automático falhou — o login vai recomeçar do zero",
             )
         return ok
 
-    def aguardar_login(self) -> None:
-        """Espera sair de /login; se houver captcha, tenta resolver automático."""
-        self._log("aguardar_login", "running", "Aguardando autenticação")
-        fim = time.time() + max(self.timeout_s, 180)
+    def _esperar_sair_do_login(self, segundos: float) -> bool | None:
+        """True se entrou. False se o captcha falhou ou a rodada acabou.
 
+        None se a verificação de e-mail continua na tela (não recarregar).
+        """
+        fim = time.time() + segundos
         while time.time() < fim:
             self._tratar_dialogos()
-            url = self.obter_driver().current_url
+            if self._tem_verificacao_email():
+                return self._aguardar_email_manual()
+
+            url = self.obter_driver().current_url or ""
             if "/login" not in url:
                 self._log("aguardar_login", "ok", f"Login confirmado. URL: {url}")
-                return
+                return True
 
             if self._tem_captcha() and not self._captcha_auto_tentado:
                 self._captcha_auto_tentado = True
-                self._resolver_captcha_automatico()
-                # Após tentativa, dá um tempo para o site redirecionar
+                ok = self._resolver_captcha_automatico()
                 time.sleep(1.0)
+                if not ok:
+                    return False
                 continue
 
             time.sleep(0.5)
+        return False
 
+    def _voltar_login_do_comeco(self) -> bool:
+        """Recarrega a tela de login. True se a sessão já estiver válida."""
+        self._log(
+            "relogin",
+            "running",
+            "Página não carregou — voltando ao login do começo para tentar o captcha de novo",
+        )
+        self._captcha_auto_tentado = False
+        driver = self.obter_driver()
+        driver.get(self.LOGIN_URL)
+        time.sleep(1.5)
+        return self.esta_logado()
+
+    def aguardar_login(self) -> None:
+        """Espera sair de /login. Se travar, reabre o login e tenta o captcha de novo."""
+        rodadas = 3
+        espera_rodada_s = 40
+        for rodada in range(1, rodadas + 1):
+            self._captcha_auto_tentado = False
+            self._log(
+                "aguardar_login",
+                "running",
+                f"Aguardando autenticação ({rodada}/{rodadas})",
+            )
+            resultado = self._esperar_sair_do_login(espera_rodada_s)
+            if resultado is True:
+                return
+            if resultado is None:
+                raise TimeoutException(
+                    "Verificação de e-mail ainda na tela. "
+                    "Conclua o link no Chrome e rode de novo. "
+                    f"URL atual: {self.obter_driver().current_url}"
+                )
+            if rodada >= rodadas:
+                break
+            if self._voltar_login_do_comeco():
+                url = self.obter_driver().current_url
+                self._log("aguardar_login", "ok", f"Login confirmado. URL: {url}")
+                return
+            self.digitar_usuario()
+            self.digitar_senha()
+            self.clicar_login()
+
+        print(
+            "\n>>> Login não carregou depois de 3 tentativas.\n"
+            ">>> Se o quebra-cabeça ainda estiver na tela, arraste manualmente.\n"
+        )
         raise TimeoutException(
-            "Login não concluído. "
-            "Se apareceu captcha (quebra-cabeça), resolva manualmente e tente de novo. "
+            "Login não concluído depois de voltar ao começo e tentar o captcha de novo. "
             f"URL atual: {self.obter_driver().current_url}"
         )
 
@@ -554,6 +757,14 @@ class LoginJms:
         """Se a sessão caiu no meio do fluxo, reloga sem matar o Chrome debug."""
         self.abrir_driver()
         driver = self.obter_driver()
+        if self._tem_verificacao_email():
+            if self._aguardar_email_manual() is not True:
+                raise TimeoutException(
+                    "Verificação de e-mail ainda na tela. Conclua o link no Chrome."
+                )
+            self.preparar_pos_login()
+            self._log("sessao", "ok", "Sessão JMS restaurada")
+            return self.obter_driver()
         if self.esta_logado():
             return driver
         self._log("sessao", "running", "Sessão expirada — relogando no JMS")
@@ -594,6 +805,12 @@ class LoginJms:
         """Idioma PT + URL de sucesso."""
         from src.auth.idioma_pt import garantir_portugues_br
 
+        if self._tem_verificacao_email():
+            if self._aguardar_email_manual() is not True:
+                raise TimeoutException(
+                    "Verificação de e-mail ainda na tela. Conclua o link no Chrome."
+                )
+
         out: dict = {}
         try:
             out["idioma"] = garantir_portugues_br(self)
@@ -608,6 +825,75 @@ class LoginJms:
             out["url_sucesso"] = None
             out["url_erro"] = str(exc)
         return out
+
+    def sair(self) -> bool:
+        """Clica no HQ e depois em Sair. O Chrome fica aberto na tela de login."""
+        driver = self.obter_driver()
+        self._log("sair", "running", "Clicando em HQ e em Sair")
+        abriu = bool(
+            driver.execute_script(
+                """
+                const el = document.querySelector('.network-name, .el-tooltip.network-name');
+                if (!el) return false;
+                el.click();
+                return true;
+                """
+            )
+        )
+        if not abriu:
+            self._log("sair", "error", "O nome HQ não apareceu na tela")
+            return False
+        time.sleep(0.8)
+        clicou = bool(
+            driver.execute_script(
+                """
+                const limpar = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                for (const el of document.querySelectorAll('.el-dropdown-menu__item')) {
+                  const icone = el.querySelector('i');
+                  const classe = icone ? String(icone.className) : '';
+                  if (classe.includes('iconquit') || limpar(el.innerText) === 'sair') {
+                    el.click();
+                    return true;
+                  }
+                }
+                return false;
+                """
+            )
+        )
+        if not clicou:
+            self._log("sair", "error", "O item Sair não apareceu no menu do HQ")
+            return False
+        fim = time.time() + 25
+        while time.time() < fim:
+            try:
+                url = (driver.current_url or "").lower()
+            except Exception:  # noqa: BLE001
+                url = ""
+            if "/login" in url:
+                self._log("sair", "ok", "Saiu da conta. A tela de login voltou.")
+                return True
+            driver.execute_script(
+                """
+                const limpar = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                for (const b of document.querySelectorAll(
+                  '.el-message-box button, .el-message-box__btns button'
+                )) {
+                  const t = limpar(b.innerText);
+                  if (t.includes('confirm') || t === 'sair' || t === 'ok' || t.includes('确定')) {
+                    b.click();
+                    return true;
+                  }
+                }
+                return false;
+                """
+            )
+            time.sleep(0.5)
+        self._log(
+            "sair",
+            "error",
+            f"Sair foi clicado, mas a tela de login não abriu. URL={driver.current_url}",
+        )
+        return False
 
     def fechar(self, encerrar_chrome: bool = True) -> None:
         """Desconecta o Selenium; opcionalmente encerra o Chrome."""

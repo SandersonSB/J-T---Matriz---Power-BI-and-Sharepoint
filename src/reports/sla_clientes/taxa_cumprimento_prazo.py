@@ -50,6 +50,7 @@ class SlaClientesTaxaCumprimentoPrazo(BaseReport):
         self.resultado_execucao: dict[str, Any] | None = None
         self._checkpoint_path = self.output_dir / "execucao_checkpoint.json"
         self._dias_desde_ping = 0
+        self._tela_aberta = False
 
     def _log(self, step: str, status: str, message: str = "") -> None:
         linha = f"[sla_clientes] {step}={status} {message}".strip()
@@ -71,8 +72,18 @@ class SlaClientesTaxaCumprimentoPrazo(BaseReport):
         assert self.driver is not None
         self._acoes = AcoesAgingDetalhes(self.driver, log=self._log)
         self._acoes.configurar_download_dir(self.store.staging_dir)
+        # Abre AgingReport só quando houver dia a baixar (_garantir_tela).
+        self._tela_aberta = False
+
+    def _garantir_tela(self) -> None:
+        if self._tela_aberta:
+            return
+        assert self._acoes is not None
+        self._acoes.driver = self.driver
+        self._acoes.configurar_download_dir(self.store.staging_dir)
         self._acoes.abrir_tela()
         self._acoes.ir_aba_detalhes()
+        self._tela_aberta = True
 
     def _ping_a_cada(self) -> int:
         try:
@@ -93,11 +104,8 @@ class SlaClientesTaxaCumprimentoPrazo(BaseReport):
         self._log("sessao", "running", "Sessão caiu — relogando e reabrindo tela")
         self.login.garantir_sessao()
         self.driver = self.login.obter_driver()
-        assert self._acoes is not None
-        self._acoes.driver = self.driver
-        self._acoes.configurar_download_dir(self.store.staging_dir)
-        self._acoes.abrir_tela()
-        self._acoes.ir_aba_detalhes()
+        self._tela_aberta = False
+        self._garantir_tela()
         self._dias_desde_ping = 0
         self._log("sessao", "ok", "Sessão ok — tela Detalhes reaberta (remonta filtro)")
         return True
@@ -194,6 +202,12 @@ class SlaClientesTaxaCumprimentoPrazo(BaseReport):
             f"Total a baixar nesta rodada: {total_dias_rodada} dia(s) "
             f"(ping sessão a cada {self._ping_a_cada()})",
         )
+        if total_dias_rodada == 0:
+            self._log(
+                "plano",
+                "ok",
+                "Nada na fila inicial — AgingReport só abre se a verificação exigir rebaixa",
+            )
 
         feitos = 0
         checkpoint: dict[str, Any] = {
@@ -644,6 +658,7 @@ class SlaClientesTaxaCumprimentoPrazo(BaseReport):
     ) -> dict[str, Any]:
         """Consulta/exporta um dia (ou xlsx vazio com cabeçalhos se grade vazia)."""
         assert self._acoes is not None
+        self._garantir_tela()
         try:
             max_ciclo = max(1, int(os.getenv("SLA_CICLO_TENTATIVAS", "3") or "3"))
         except ValueError:
@@ -651,8 +666,10 @@ class SlaClientesTaxaCumprimentoPrazo(BaseReport):
 
         ultimo: Exception | None = None
         usar_somente_datas = filtro_ja_montado
+        primeira_export: datetime | None = None
         for ciclo in range(1, max_ciclo + 1):
             try:
+                self._acoes.garantir_url_tela()
                 if ciclo > 1:
                     self._log(
                         "filtro",
@@ -699,20 +716,32 @@ class SlaClientesTaxaCumprimentoPrazo(BaseReport):
                 # Snapshot da Central ANTES do Export — evita baixar o dia anterior
                 linhas_antes = self._acoes._snapshot_central_detalhes("Detalhes")  # noqa: SLF001
                 exportado_em = self._acoes.exportar()
+                if primeira_export is None:
+                    primeira_export = exportado_em
                 arquivo = self._acoes.aguardar_e_baixar(
                     staging=self.store.staging_dir,
                     nome_contem="Detalhes",
                     exportado_em=exportado_em,
                     linhas_antes=linhas_antes,
+                    aceitar_desde=primeira_export,
                 )
                 self.store.validar_arquivo_baixado(arquivo)
+                if filtro.id == "mercado":
+                    tiradas = self.store.excluir_cliente_d2d(arquivo)
+                    if tiradas:
+                        self._log(
+                            "filtro",
+                            "ok",
+                            f"{filtro.nome_log} | {dia.isoformat()} — excluídas "
+                            f"{tiradas} linhas do cliente do Mercado D2D",
+                        )
                 destino = self.store.registrar_download(filtro.id, dia, arquivo)
                 # registrar_download já valida coluna Data == dia (senão apaga e raise)
                 self._log(
                     "validacao",
                     "ok",
                     f"[Data] {filtro.nome_log} | {dia.isoformat()} — "
-                    "coluna Data confere com o nome do arquivo",
+                    "coluna Data e a origem do pedido conferem com o filtro",
                 )
                 return {
                     "filtro": filtro.id,

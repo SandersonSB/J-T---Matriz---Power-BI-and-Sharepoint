@@ -14,6 +14,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.remote.webdriver import WebDriver
 
 from src.reports.sla_clientes.acoes import AcoesAgingDetalhes, DownloadInfraError
+from src.reports.sla_clientes.abrir_tela_util import abrir_url_aguardar_form
 from src.reports.sla_clientes.campos import CampoNaoEncontrado
 
 LogFn = Callable[[str, str, str], None]
@@ -36,6 +37,7 @@ class AcoesRessarcimentoMatriz:
         self.driver = driver
         self.log = log or _noop
         self._central = AcoesAgingDetalhes(driver, log=self.log)
+        self._central.definir_url_tela(self.URL, reabrir=self.abrir_tela)
         self._export_mode = "central"  # "central" | "direct"
 
     def configurar_download_dir(self, pasta) -> None:
@@ -105,17 +107,12 @@ class AcoesRessarcimentoMatriz:
         self.log("acao", "ok", f"Clicou botão: {textos[0]} via={via}")
 
     def abrir_tela(self) -> None:
-        self.log("acao", "running", "Abrindo Gestão de ressarcimento da matriz")
-        self.driver.get(self.URL)
-        time.sleep(2.5)
-        for _ in range(25):
-            n = self.driver.execute_script(
-                "return document.querySelectorAll('.el-form-item').length"
-            )
-            if n and int(n) > 0:
-                break
-            time.sleep(0.4)
-        self.log("acao", "ok", "Tela carregada")
+        abrir_url_aguardar_form(
+            self.driver,
+            self.URL,
+            log=self.log,
+            titulo="Gestão de ressarcimento da matriz",
+        )
 
     def limpar(self) -> None:
         self._esc()
@@ -417,11 +414,15 @@ class AcoesRessarcimentoMatriz:
         self._clicar_botao("consultar", "query", campo_id="btn_consultar")
         time.sleep(0.8)
         self._aguardar_loading()
-        if not self._grid_tem_linhas():
+        tem = self._grid_tem_linhas()
+        tentativa = 1
+        while not tem and tentativa < 5:
+            tentativa += 1
+            self.log("acao", "running", f"Grade vazia após Consultar — consulta {tentativa}/5")
             self._clicar_botao("consultar", "query", campo_id="btn_consultar")
             time.sleep(0.8)
             self._aguardar_loading()
-        tem = self._grid_tem_linhas()
+            tem = self._grid_tem_linhas()
         self.log(
             "acao",
             "ok" if tem else "running",
@@ -501,83 +502,130 @@ class AcoesRessarcimentoMatriz:
             raise RuntimeError(f"outExcel falhou: {result}")
         msgs = result.get("msgs") or []
         msg = " | ".join(msgs)
-        low = msg.lower()
+        low = (
+            msg.lower()
+            .replace("ç", "c")
+            .replace("ã", "a")
+            .replace("á", "a")
+            .replace("é", "e")
+        )
         if "json parse" in low or "localdatetime" in low:
             raise RuntimeError(f"Export rejeitado pela API: {msg[:240]}")
-        # Central job toast (PT/CN)
+        # "Solicitação concluída" = job aceito → arquivo na Central (não blob local)
         if any(
             x in low
             for x in (
                 "centro de download",
                 "download center",
                 "tarefa",
+                "solicitacao concluida",
+                "solicitacao enviada",
+                "exportacao concluida",
                 "下载中心",
                 "导出任务",
+                "申请完成",
+                "导出成功",
             )
         ) or any("130093033" in m for m in msgs):
             self._export_mode = "central"
             self.log("acao", "ok", f"Export → Central; msg={msg[:160]}")
+        elif not msg.strip():
+            # sem toast: pode ser blob local OU Central silenciosa — tenta short direct
+            self._export_mode = "direct_then_central"
+            self.log("acao", "ok", "Export → sem toast; tenta direto curto + Central")
         else:
-            # sem toast de Central: outExcel salvou blob local (PK/xlsx)
-            self._export_mode = "direct"
+            self._export_mode = "direct_then_central"
             self.log(
                 "acao",
                 "ok",
-                f"Export → download direto (sem job Central); msg={msg[:120] or '—'}",
+                f"Export → modo híbrido (direto curto → Central); msg={msg[:120]}",
             )
         return exportado_em
 
     def snapshot_central(self) -> list[str]:
-        # Não abre Central antes do export — neste módulo o outExcel
-        # às vezes baixa xlsx direto; modal aberto atrapalha.
+        # Não abre Central antes do export (modal atrapalha blob local).
+        # No fallback Central, o match usa exportado_em.
         return []
 
-    def aguardar_e_baixar(self, *, staging, exportado_em: datetime, linhas_antes: list[str]):
+    def _aguardar_xlsx_direto(self, staging, exportado_em: datetime, timeout_s: float):
         from pathlib import Path
 
         staging = Path(staging)
         staging.mkdir(parents=True, exist_ok=True)
-        if getattr(self, "_export_mode", "central") == "direct":
-            self.log("acao", "running", "Aguardando xlsx do download direto")
-            fim = time.time() + 180
-            min_mtime = exportado_em.timestamp() - 5
-            while time.time() < fim:
-                cands = [
-                    p
-                    for p in staging.iterdir()
-                    if p.is_file()
-                    and p.suffix.lower() in {".xlsx", ".xls", ".csv"}
-                    and not p.name.endswith(".crdownload")
-                    and p.stat().st_mtime >= min_mtime
-                ]
-                if cands:
-                    escolhido = max(cands, key=lambda p: p.stat().st_mtime)
-                    # outExcel nomeia .xls mas conteúdo é OOXML — força .xlsx
-                    try:
-                        mag = escolhido.read_bytes()[:2]
-                    except Exception:  # noqa: BLE001
-                        mag = b""
-                    if mag == b"PK" and escolhido.suffix.lower() != ".xlsx":
-                        dest = escolhido.with_suffix(".xlsx")
-                        if dest.exists():
-                            dest.unlink()
-                        escolhido = escolhido.rename(dest)
-                    self.log("acao", "ok", f"Download direto: {escolhido.name}")
-                    return escolhido
-                time.sleep(0.45)
-            raise TimeoutError(
-                f"Timeout aguardando xlsx direto após export {exportado_em}"
+        fim = time.time() + timeout_s
+        min_mtime = exportado_em.timestamp() - 5
+        while time.time() < fim:
+            cands = [
+                p
+                for p in staging.iterdir()
+                if p.is_file()
+                and p.suffix.lower() in {".xlsx", ".xls", ".csv"}
+                and not p.name.endswith(".crdownload")
+                and p.stat().st_mtime >= min_mtime
+            ]
+            if cands:
+                escolhido = max(cands, key=lambda p: p.stat().st_mtime)
+                try:
+                    mag = escolhido.read_bytes()[:2]
+                except Exception:  # noqa: BLE001
+                    mag = b""
+                if mag == b"PK" and escolhido.suffix.lower() != ".xlsx":
+                    dest = escolhido.with_suffix(".xlsx")
+                    if dest.exists():
+                        dest.unlink()
+                    escolhido = escolhido.rename(dest)
+                self.log("acao", "ok", f"Download direto: {escolhido.name}")
+                return escolhido
+            time.sleep(0.45)
+        return None
+
+    def aguardar_e_baixar(
+        self,
+        *,
+        staging,
+        exportado_em: datetime,
+        linhas_antes: list[str],
+        aceitar_desde: datetime | None = None,
+    ):
+        mode = getattr(self, "_export_mode", "central")
+        if mode in {"direct", "direct_then_central"}:
+            # Direto puro antigo esperava 180s e travava a fila 3 meses.
+            # Agora: no máx. 20s; se não veio, vai pra Central.
+            espera = 20 if mode == "direct_then_central" else 25
+            self.log(
+                "acao",
+                "running",
+                f"Aguardando xlsx direto (até {espera}s)…",
+            )
+            achou = self._aguardar_xlsx_direto(staging, exportado_em, espera)
+            if achou is not None:
+                return achou
+            if mode == "direct":
+                raise TimeoutError(
+                    f"Timeout aguardando xlsx direto após export {exportado_em}"
+                )
+            self.log(
+                "acao",
+                "running",
+                "Sem arquivo local — buscando na Central de Downloads",
             )
         return self._central.aguardar_e_baixar(
             staging=staging,
             nome_contem=CENTRAL_NOME,
             exportado_em=exportado_em,
             linhas_antes=linhas_antes,
+            aceitar_desde=aceitar_desde,
             timeout_s=600,
         )
 
     def fechar_central_downloads(self) -> None:
         self._central.fechar_central_downloads()
+
+    def garantir_url(self) -> None:
+        """Não preenche filtro se o Chrome estiver na tela de outro relatório."""
+        self._central.driver = self.driver
+        self._central.definir_url_tela(self.URL, reabrir=self.abrir_tela)
+        self._central.garantir_url_tela()
 
     def voltar_aba_jms(self) -> None:
         """Fecha Central/abas ruins e reabre ESTA tela (não AgingReport)."""
@@ -585,12 +633,9 @@ class AcoesRessarcimentoMatriz:
             self.fechar_central_downloads()
         except Exception:  # noqa: BLE001
             pass
-        try:
-            self._central._voltar_aba_jms()  # noqa: SLF001
-        except Exception:  # noqa: BLE001
-            pass
-        # _voltar_aba_jms pode ter ido para AgingReport — volta ao claimManagement
-        self.abrir_tela()
+        self._central.definir_url_tela(self.URL, reabrir=self.abrir_tela)
+        self._central._voltar_aba_jms()  # noqa: SLF001
+        self.garantir_url()
 
 
 __all__ = ["CENTRAL_NOME", "HORA_CONSULTA", "AcoesRessarcimentoMatriz", "DownloadInfraError"]

@@ -16,32 +16,44 @@ class Producao:
 
     Liberado:
       - login_jms
+      - SLA SHEIN (bipagens, gestão, handover, coleta final e depósito)
       - sla_clientes_ticket_comum
       - sla_clientes_ressarcimento_matriz
       - sla_clientes_pacote_problematico
       - sla_clientes_conclusao_sistema
       - sla_clientes_taxa_cumprimento_prazo
+      - sla_clientes_sharepoint  (1 mês → pasta Sharepoint SLA Clientes)
 
-    Ordem dos relatórios (curto → longo):
+    Ordem dos relatórios (curto → longo → sharepoint):
       1) ticket_comum
       2) ressarcimento_matriz
       3) pacote_problematico
       4) conclusao_sistema
       5) taxa_cumprimento_prazo
+      6) sharepoint (consolida 1 mês; sem browser)
 
     Produção: SLA_MAX_DIAS_POR_FILTRO=0 → janela ~3 meses (d-1).
     Smoke: =1 → só o dia d-1.
+    SharePoint: SLA_SHAREPOINT_MAX_DIAS=0 → mês inteiro; =1 → só d-1 (teste).
     """
 
     NOME = "Producao"
 
-    # Ordem fixa na mesma sessão Chrome (curtos → taxa)
+    # SLA SHEIN primeiro (1 dia: SHEIN_MAX_DIAS=1). Depois o SLA Clientes inteiro.
     ORDEM_RELATORIOS: tuple[str, ...] = (
+        "sla_shein_entregas",
+        "sla_shein_gestao_remessas",
+        "sla_shein_handover",
         "sla_clientes_ticket_comum",
         "sla_clientes_ressarcimento_matriz",
         "sla_clientes_pacote_problematico",
         "sla_clientes_conclusao_sistema",
         "sla_clientes_taxa_cumprimento_prazo",
+        "sla_shein_entregas_colher",
+        "sla_shein_sharepoint",
+        "sla_clientes_sharepoint",
+        "sla_sharepoint_sync_fim",
+        "sla_clientes_csv",
     )
 
     # Catálogo: o que existe no projeto e em que estágio está
@@ -49,6 +61,36 @@ class Producao:
         "login_jms": {
             "status": "producao",
             "descricao": "Login JMS + idioma PT + validações de sessão",
+        },
+        "sla_shein_entregas": {
+            "status": "producao",
+            "descricao": (
+                "Consulta das bipagens (tempo real) — assinatura, origem SHEIN, "
+                "estação inferior; fraciona por horário; pede a primeira fatia e "
+                "sai. Não volta na Central enquanto o resto roda. SHEIN_MAX_DIAS=1 olha só ontem"
+            ),
+        },
+        "sla_shein_gestao_remessas": {
+            "status": "producao",
+            "descricao": (
+                "Gestão de pedido JMS de remessa — tira o HQ, 5 clientes numa "
+                "consulta; SHEIN_MAX_DIAS=1 olha só ontem"
+            ),
+        },
+        "sla_shein_handover": {
+            "status": "producao",
+            "descricao": (
+                "Taxa de coleta no prazo — aba Detalhes, origem Shein; "
+                "SHEIN_MAX_DIAS=1 olha só ontem"
+            ),
+        },
+        "sla_shein_sharepoint": {
+            "status": "producao",
+            "descricao": (
+                "Depósito SHEIN — copia para os atalhos só o dia que a pasta "
+                "ainda não cobre; valida layout/data antes; não substitui "
+                "arquivo existente; alivia Power BI Pro se passar do teto"
+            ),
         },
         "sla_clientes_ticket_comum": {
             "status": "producao",
@@ -88,6 +130,41 @@ class Producao:
             "descricao": (
                 "SLA Clientes · Taxa de cumprimento de prazo — "
                 "1 filtro por vez × janela 3 meses (d-1); backup eterno"
+            ),
+        },
+        "sla_clientes_sharepoint": {
+            "status": "producao",
+            "descricao": (
+                "SLA Clientes · SharePoint — consolida local + upload d-1 "
+                "(tickets→Tickets; taxa→Relatório SLA; pacote→Insucesso; "
+                "conclusao→Perdas) via Microsoft Graph"
+            ),
+        },
+        "sla_shein_entregas_colher": {
+            "status": "producao",
+            "descricao": (
+                "Consulta das bipagens — só depois de Gestão, Handover e SLA Clientes. "
+                "Abre a Central uma vez, clica em Consultar e espera ali até o dia "
+                "fechar no disco. Não deposita no SharePoint."
+            ),
+        },
+        "sla_clientes_parquet": {
+            "status": "off",
+            "descricao": "Desligado. A base do SLA Clientes é o CSV diário em Cx_Data_Hub.",
+        },
+        "sla_sharepoint_sync_fim": {
+            "status": "producao",
+            "descricao": (
+                "Espera o OneDrive só no fim, depois de todos os downloads "
+                "e de todas as cópias para Shortcuts"
+            ),
+        },
+        "sla_clientes_csv": {
+            "status": "producao",
+            "descricao": (
+                "SLA Clientes · um CSV por dia no layout do data.xlsx (15 colunas). "
+                "Grava só o dia que falta e tira o que saiu da janela. "
+                "Pasta: data/sla_clientes/Cx_Data_Hub"
             ),
         },
         "example_report": {

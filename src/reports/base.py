@@ -11,6 +11,14 @@ if TYPE_CHECKING:
     from src.auth.login_jms import LoginJms
 
 
+class ReiniciarSessao(RuntimeError):
+    """A consulta não baixou este horário. Não é grade vazia.
+
+    A sessão recomeça, os outros relatórios vão na frente e a coleta
+    das bipagens retoma da última fatia gravada.
+    """
+
+
 class BaseReport(ABC):
     """Classe base de todo relatório.
 

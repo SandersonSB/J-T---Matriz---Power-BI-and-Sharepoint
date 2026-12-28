@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from src.reports.base import BaseReport
+from src.reports.base import BaseReport, ReiniciarSessao
 from .logger import RunLogger
 
 
@@ -57,6 +57,18 @@ class ReportRunner:
             )
             return "ok"
 
+        except ReiniciarSessao as exc:
+            self.logger.log(
+                report=name,
+                step="error",
+                status="error",
+                message=str(exc),
+            )
+            try:
+                report.cleanup()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         except Exception as exc:  # noqa: BLE001
             self.logger.log(
                 report=name,

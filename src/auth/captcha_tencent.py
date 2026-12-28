@@ -16,6 +16,22 @@ if TYPE_CHECKING:
     from src.core.logger import RunLogger
 
 
+def _ler_imagem(path: Path, flags: int = cv2.IMREAD_COLOR):
+    """Lê PNG sem cv2.imread.
+
+    OpenCV 5 no Windows não abre caminho com acento (Área de Trabalho).
+    """
+    data = np.frombuffer(Path(path).read_bytes(), dtype=np.uint8)
+    return cv2.imdecode(data, flags)
+
+
+def _gravar_imagem(path: Path, img: np.ndarray) -> None:
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        raise RuntimeError(f"Falha ao gravar imagem {path.name}")
+    Path(path).write_bytes(buf.tobytes())
+
+
 class CaptchaTencent:
     """Completa a imagem: mede VAZIO e PEÇA e acerta num único arraste.
 
@@ -199,7 +215,7 @@ class CaptchaTencent:
         area = self._area()
         path = self.debug_dir / f"bg_{tag}.png"
         area.screenshot(str(path))
-        img = cv2.imread(str(path))
+        img = _ler_imagem(path)
         if img is None:
             raise RuntimeError("Falha ao capturar área do captcha")
 
@@ -226,7 +242,7 @@ class CaptchaTencent:
         mask = None
         piece_edges = None
         if fg_path and Path(fg_path).exists():
-            fg_img = cv2.imread(str(fg_path), cv2.IMREAD_UNCHANGED)
+            fg_img = _ler_imagem(fg_path, cv2.IMREAD_UNCHANGED)
             if fg_img is not None:
                 if fg_img.ndim == 3 and fg_img.shape[2] == 4:
                     alpha = fg_img[:, :, 3]
@@ -255,7 +271,7 @@ class CaptchaTencent:
             piece_gray = gray[py0 : py0 + ph, px0 : px0 + pw].copy()
             mask, piece_edges = self._mascara_formato_peca(piece_gray)
 
-        cv2.imwrite(str(self.debug_dir / f"mask_{tag}.png"), mask)
+        _gravar_imagem(self.debug_dir / f"mask_{tag}.png", mask)
         bin_mask = mask > 127
         if int(np.count_nonzero(bin_mask)) < 80:
             raise RuntimeError("Máscara da peça ficou vazia")
@@ -310,7 +326,7 @@ class CaptchaTencent:
             (0, 0, 255),
             1,
         )
-        cv2.imwrite(str(self.debug_dir / f"vazio_{tag}.png"), annotated)
+        _gravar_imagem(self.debug_dir / f"vazio_{tag}.png", annotated)
 
         x0_css = x0_shot * escala
         x1_css = x1_shot * escala
@@ -354,7 +370,7 @@ class CaptchaTencent:
         path = self.debug_dir / f"medida_{tag}.png"
         try:
             self._area().screenshot(str(path))
-            img = cv2.imread(str(path))
+            img = _ler_imagem(path)
             if img is None:
                 return
             h, w = img.shape[:2]
@@ -371,7 +387,7 @@ class CaptchaTencent:
             cv2.rectangle(
                 img, (sx(vazio_x0), y_mid - 30), (sx(vazio_x1), y_mid + 30), (0, 0, 255), 2
             )
-            cv2.imwrite(str(path), img)
+            _gravar_imagem(path, img)
         except Exception:  # noqa: BLE001
             pass
 
