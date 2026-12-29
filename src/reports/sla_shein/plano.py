@@ -201,46 +201,51 @@ def dias_faltantes(pasta: Path, agora: datetime | None = None) -> list[date]:
     return faltam
 
 
-def pasta_backup_shein() -> Path:
-    """Atalho SLA Shein - Backup. Os dias mais antigos das três pastas vão para cá."""
-    env = (os.getenv("SHAREPOINT_SYNC_FOLDER_SHEIN_BACKUP") or "").strip()
+def _atalho_shein(nome_biblioteca: str, nome_antigo: str, env_key: str) -> Path:
+    """Pasta do SLA Shein. .env se existir; senão a biblioteca nova; senão o atalho antigo."""
+    env = (os.getenv(env_key) or "").strip()
+    if env and Path(env).is_dir():
+        return Path(env)
+    from src.reports.sla_clientes.sharepoint.sync_local import _onedrives_jt
+
+    candidatos: list[Path] = []
+    for raiz in _onedrives_jt():
+        atalhos = raiz / "Shortcuts"
+        candidatos.append(atalhos / "SLA Shein - Documentos" / nome_biblioteca)
+        candidatos.append(atalhos / nome_antigo)
+    for candidato in candidatos:
+        if candidato.is_dir():
+            return candidato
     if env:
         return Path(env)
-    raiz = Path(
-        os.getenv(
-            "SHAREPOINT_SYNC_ROOT",
-            r"C:\Users\sanderson.batista\OneDrive - J&T EXPRESS BRAZIL LTDA",
-        )
+    return candidatos[0] if candidatos else Path()
+
+
+def pasta_backup_shein() -> Path:
+    """Backup do SLA Shein. Os dias mais antigos das três pastas vão para cá."""
+    return _atalho_shein(
+        "Backup",
+        "SLA Shein - Backup",
+        "SHAREPOINT_SYNC_FOLDER_SHEIN_BACKUP",
     )
-    return raiz / "Shortcuts" / "SLA Shein - Backup"
 
 
 def pastas_shein() -> dict[str, Path]:
     """Atalhos reais. O .env pode apontar outro caminho."""
-    raiz = Path(
-        os.getenv(
-            "SHAREPOINT_SYNC_ROOT",
-            r"C:\Users\sanderson.batista\OneDrive - J&T EXPRESS BRAZIL LTDA",
-        )
-    )
-    atalhos = raiz / "Shortcuts"
     return {
-        PREFIXO_ENTREGAS: Path(
-            os.getenv(
-                "SHAREPOINT_SYNC_FOLDER_SHEIN_ENTREGAS",
-                str(atalhos / "SLA Shein - Entregas"),
-            )
+        PREFIXO_ENTREGAS: _atalho_shein(
+            "Entregas",
+            "SLA Shein - Entregas",
+            "SHAREPOINT_SYNC_FOLDER_SHEIN_ENTREGAS",
         ),
-        PREFIXO_REMESSAS: Path(
-            os.getenv(
-                "SHAREPOINT_SYNC_FOLDER_SHEIN_REMESSAS",
-                str(atalhos / "SLA Shein - Gestão Remessas"),
-            )
+        PREFIXO_REMESSAS: _atalho_shein(
+            "Gestão Remessas",
+            "SLA Shein - Gestão Remessas",
+            "SHAREPOINT_SYNC_FOLDER_SHEIN_REMESSAS",
         ),
-        PREFIXO_HANDOVER: Path(
-            os.getenv(
-                "SHAREPOINT_SYNC_FOLDER_SHEIN_HANDOVER",
-                str(atalhos / "SLA Shein - Handover"),
-            )
+        PREFIXO_HANDOVER: _atalho_shein(
+            "Handover",
+            "SLA Shein - Handover",
+            "SHAREPOINT_SYNC_FOLDER_SHEIN_HANDOVER",
         ),
     }

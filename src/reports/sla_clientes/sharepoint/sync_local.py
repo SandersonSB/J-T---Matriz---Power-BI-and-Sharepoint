@@ -115,59 +115,120 @@ def garantir_onedrive_aberto(log: LogFn) -> bool:
     return False
 
 
-def _onedrive_jt() -> Path | None:
-    """Detecta ``OneDrive - J&T EXPRESS BRAZIL LTDA`` no perfil atual."""
+# Atalho novo: a biblioteca inteira vira uma pasta dentro de Shortcuts.
+# Atalho antigo: cada pasta do site era um atalho solto em Shortcuts.
+_SHOPEE_BIBLIOTECA = "SLA SHOPEE - Documentos"
+_PASTAS_SHOPEE = {
+    "Ticket_e_Ressarcimento": ("Tickets", "SLA SHOPEE - Tickets"),
+    "taxa_cumprimento_prazo": ("Relatório SLA", "SLA SHOPEE - Relatório SLA"),
+    "pacote_problematico": ("Insucesso na entrega", "SLA SHOPEE - Insucesso na entrega"),
+    "conclusao_sistema": ("Perdas", "SLA SHOPEE - Perdas"),
+}
+_ENV_PASTAS_SHOPEE = {
+    "Ticket_e_Ressarcimento": "SHAREPOINT_SYNC_FOLDER_TICKETS",
+    "taxa_cumprimento_prazo": "SHAREPOINT_SYNC_FOLDER_TAXA",
+    "pacote_problematico": "SHAREPOINT_SYNC_FOLDER_PACOTE",
+    "conclusao_sistema": "SHAREPOINT_SYNC_FOLDER_CONCLUSAO",
+}
+
+
+def _onedrives_jt() -> list[Path]:
+    """OneDrives da J&T no perfil. O que tem a biblioteca nova vem primeiro."""
     home = Path.home()
-    candidatos = [
-        home / "OneDrive - J&T EXPRESS BRAZIL LTDA",
-        home / "J&T EXPRESS BRAZIL LTDA",
-    ]
+    brutos: list[Path] = []
+    for nome in ("OneDriveCommercial", "OneDrive"):
+        bruto = (os.environ.get(nome) or "").strip()
+        if bruto:
+            brutos.append(Path(bruto))
+    brutos.extend(
+        [
+            home / "OneDrive - J&T EXPRESS BRAZIL LTDA",
+            home / "J&T EXPRESS BRAZIL LTDA",
+        ]
+    )
     try:
         for p in home.iterdir():
             if not p.is_dir():
                 continue
             n = p.name.casefold()
             if "j&t" in n or "jt express" in n:
-                candidatos.append(p)
+                brutos.append(p)
     except OSError:
         pass
-    for c in candidatos:
-        if c.is_dir():
-            return c
     env = (os.getenv("SHAREPOINT_SYNC_ROOT") or "").strip()
     if env:
-        p = Path(env)
-        if p.is_dir():
-            return p
+        brutos.append(Path(env))
+
+    vistos: list[Path] = []
+    chaves: set[str] = set()
+    for candidato in brutos:
+        try:
+            if not candidato.is_dir():
+                continue
+            chave = str(candidato.resolve()).casefold()
+        except OSError:
+            continue
+        if chave in chaves:
+            continue
+        chaves.add(chave)
+        vistos.append(candidato)
+
+    def ordem(pasta: Path) -> tuple[int, str]:
+        atalhos = pasta / "Shortcuts"
+        if (atalhos / _SHOPEE_BIBLIOTECA).is_dir() or (
+            atalhos / "SLA Shein - Documentos"
+        ).is_dir():
+            return (0, pasta.name.casefold())
+        if (atalhos / "SLA SHOPEE - Relatório SLA").is_dir():
+            return (1, pasta.name.casefold())
+        return (2, pasta.name.casefold())
+
+    vistos.sort(key=ordem)
+    return vistos
+
+
+def _onedrive_jt() -> Path | None:
+    """OneDrive da J&T que tem os atalhos do SLA. A biblioteca nova ganha da antiga."""
+    contas = _onedrives_jt()
+    return contas[0] if contas else None
+
+
+def _atalho_existente(candidatos: list[Path]) -> Path | None:
+    for candidato in candidatos:
+        try:
+            if candidato.is_dir():
+                return candidato
+        except OSError:
+            continue
     return None
 
 
+def _atalho_shopee(nome_biblioteca: str, nome_antigo: str) -> Path | None:
+    candidatos: list[Path] = []
+    for root in _onedrives_jt():
+        atalhos = root / "Shortcuts"
+        candidatos.append(atalhos / _SHOPEE_BIBLIOTECA / nome_biblioteca)
+        candidatos.append(atalhos / nome_antigo)
+    return _atalho_existente(candidatos)
+
+
 def pastas_sync_padrao() -> dict[str, Path]:
-    """Mapeia chave do relatório → atalho do site SLA em OneDrive\\Shortcuts."""
-    root = _onedrive_jt()
-    atalhos = (root / "Shortcuts") if root else None
+    """Mapeia chave do relatório → pasta do site SLA no OneDrive.
 
-    # Nomes reais dos atalhos "Adicionar atalho ao OneDrive" do site SLA SHOPEE.
-    defaults = {
-        "Ticket_e_Ressarcimento": "SLA SHOPEE - Tickets",
-        "taxa_cumprimento_prazo": "SLA SHOPEE - Relatório SLA",
-        "pacote_problematico": "SLA SHOPEE - Insucesso na entrega",
-        "conclusao_sistema": "SLA SHOPEE - Perdas",
-    }
-    env_keys = {
-        "Ticket_e_Ressarcimento": "SHAREPOINT_SYNC_FOLDER_TICKETS",
-        "taxa_cumprimento_prazo": "SHAREPOINT_SYNC_FOLDER_TAXA",
-        "pacote_problematico": "SHAREPOINT_SYNC_FOLDER_PACOTE",
-        "conclusao_sistema": "SHAREPOINT_SYNC_FOLDER_CONCLUSAO",
-    }
-
+    O .env ganha quando a pasta existe. Senão vale o atalho novo
+    (``Shortcuts\\SLA SHOPEE - Documentos\\...``) e, por último, o atalho antigo.
+    """
     out: dict[str, Path] = {}
-    for chave, nome_pasta in defaults.items():
-        env_path = (os.getenv(env_keys[chave]) or "").strip()
-        if env_path:
+    for chave, (nome_biblioteca, nome_antigo) in _PASTAS_SHOPEE.items():
+        env_path = (os.getenv(_ENV_PASTAS_SHOPEE[chave]) or "").strip()
+        if env_path and Path(env_path).is_dir():
             out[chave] = Path(env_path)
-        elif atalhos is not None:
-            out[chave] = atalhos / nome_pasta
+            continue
+        achado = _atalho_shopee(nome_biblioteca, nome_antigo)
+        if achado is not None:
+            out[chave] = achado
+        elif env_path:
+            out[chave] = Path(env_path)
         else:
             out[chave] = Path()
     return out
@@ -185,13 +246,15 @@ _DATA_CURTA_RE = re.compile(r"(?<!\d)(\d{2})-(\d{2})(?!-\d)")
 
 
 def pasta_backup() -> Path:
-    """Atalho Backup, ao lado das outras pastas do site SLA."""
+    """Backup do SLA SHOPEE, na biblioteca nova ou no atalho antigo."""
     env = (os.getenv("SHAREPOINT_SYNC_FOLDER_BACKUP") or "").strip()
+    if env and Path(env).is_dir():
+        return Path(env)
+    achado = _atalho_shopee("Backup", "SLA SHOPEE - Backup")
+    if achado is not None:
+        return achado
     if env:
         return Path(env)
-    root = _onedrive_jt()
-    if root is not None:
-        return root / "Shortcuts" / "SLA SHOPEE - Backup"
     return Path()
 
 
